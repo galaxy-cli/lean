@@ -1,205 +1,185 @@
 #!/usr/bin/env python3
 """lean - track calorie deficit and body fat estimates.
 
-Self-contained: creates its own SQLite database at
-~/.local/share/lean/lean.db on first run. Pure standard library, so
-unlike brief there's no venv/dependency bootstrapping needed at all.
-
-Data model: a single append-only `entries` table. Each edit inserts one
-new timestamped row with only the fields relevant to that edit filled in
-(everything else NULL) -- a partial snapshot, not a full record. Every
-calculation resolves "the most recently known value of field X" by
-scanning backward through entries independently per field, so e.g.
-logging today's weight doesn't require re-entering your waist and neck,
-and vice versa. See get_latest() and iter_snapshots-style scans below.
-
-The one deliberate exception to "append-only" is `--edit --clear`, which
-removes all stored rows/values for a topic.
+Self-contained SQLite tracker at ~/.local/share/lean/lean.db using a
+single append-only `entries` table with partial snapshots per edit.
+Latest non-null values per field are resolved by scanning backward.
+`--edit --clear` nulls or prunes stored fields for a topic.
 """
+from __future__ import annotations
+
 import argparse
+from datetime import datetime, timedelta
+import json
 import math
 import os
 import re
 import sqlite3
 import sys
-from datetime import datetime
+from typing import Any, Callable
 
 APP_DIR = os.path.expanduser("~/.local/share/lean")
 DB_PATH = os.path.join(APP_DIR, "lean.db")
 
-ACTIVITY_LEVELS = {
-    "sedentary": 1.2,
-    "light": 1.375,
-    "moderate": 1.55,
-    "very": 1.725,
-    "athlete": 1.9,
-}
+CM_PER_IN = 2.54
+LB_PER_KG = 2.20462
+KCAL_PER_LB = 3500.0
+WEEKS_PER_MONTH = 52.0 / 12.0
 
-# Standard ACE body-fat ranges, ordered low to high, per sex.
+ACTIVITY = {"sedentary": 1.2, "light": 1.375, "moderate": 1.55, "very": 1.725, "athlete": 1.9}
+PROFILE_FIELDS = ("sex", "height_cm", "age", "activity_level")
+BODYFAT_FIELDS = ("waist_cm", "neck_cm", "hip_cm")
+ALL_FIELDS = (*PROFILE_FIELDS, "weight_kg", "intake_kcal", *BODYFAT_FIELDS)
+SQL_TYPES = {"sex": "TEXT", "activity_level": "TEXT", "age": "INTEGER"}
+
 BODYFAT_CATEGORIES = {
-    "m": [("Essential Fat", 0, 5), ("Athletes", 6, 13), ("Fitness", 14, 17),
-          ("Average", 18, 24), ("Obese", 25, 999)],
-    "f": [("Essential Fat", 0, 13), ("Athletes", 14, 20), ("Fitness", 21, 24),
-          ("Average", 25, 31), ("Obese", 32, 999)],
+    "m": [("Essential Fat", 0, 5), ("Athletes", 6, 13), ("Fitness", 14, 17), ("Average", 18, 24), ("Obese", 25, 999)],
+    "f": [("Essential Fat", 0, 13), ("Athletes", 14, 20), ("Fitness", 21, 24), ("Average", 25, 31), ("Obese", 32, 999)],
 }
-
-FIELDS = ["sex", "height_cm", "age", "activity_level", "weight_kg",
-          "intake_kcal", "waist_cm", "neck_cm", "hip_cm"]
-
-# Which stored columns belong to each topic (used by --clear). The reports
-# (--loss, --gain, --deficit, --surplus, --range) are calculated from other
-# data, so they own none.
 TOPIC_FIELDS = {
-    "profile": ["sex", "height_cm", "age", "activity_level", "weight_kg", "intake_kcal"],
+    "profile": [*PROFILE_FIELDS, "weight_kg", "intake_kcal"],
     "weight": ["weight_kg"],
     "intake": ["intake_kcal"],
-    "bodyfat": ["waist_cm", "neck_cm", "hip_cm"],
+    "bodyfat": [*BODYFAT_FIELDS],
 }
-TOPIC_LABELS = {"profile": "profile (including weight and intake)"}
+ALL_VIEWS = ("profile", "weight", "intake", "bodyfat", "bodyfat-ranges", "deficit", "surplus", "loss", "gain")
 
 
-# --- UNIT PARSING -----------------------------------------------------
-# Kept deliberately simple for a first draft: lengths default to cm when
-# no unit is given, mass defaults to lb (matching how most people in
-# practice think of body weight) -- documented via the prompt hints.
+class LeanError(LookupError):
+    def __init__(self, msg: str, hint: str | None = None):
+        super().__init__(msg)
+        self.hint = hint
 
-def add_decimal(raw):
-    """Give a leading whole number a decimal part: "228lb" -> "228.0lb".
-    Numbers that already have one are left alone."""
+
+# --- PARSING & FORMATTING ---------------------------------------------
+
+def _dec(raw: str) -> str:
     return re.sub(r"^(\d+)(?![\d.])", r"\1.0", raw.strip())
 
 
-def parse_length(raw, label, require_unit=False):
-    """Parse a height/circumference measurement into centimeters.
-    Accepts "178cm", "70in", "5'10\"", or a bare number (assumed cm).
-    With require_unit=True only an explicit in or cm value is accepted
-    (e.g. "15in", "38.1 cm"); bare numbers and feet'inches are rejected."""
-    raw = raw.strip().lower()
+def parse_length(raw: str, label: str, *, require_unit: bool = False) -> float:
+    s = raw.strip().lower()
     if require_unit:
-        raw = add_decimal(raw)
-        m = re.match(r"^(\d+(?:\.\d+)?)\s*(cm|in|inch|inches)$", raw)
-        if not m:
-            raise ValueError(f"Include a unit for {label} (in or cm), like 15in or 38.1cm")
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*(cm|in|inch|inches)$", _dec(s))
+        if not m or float(m.group(1)) <= 0:
+            raise ValueError(f"Enter a positive length with unit for {label} (e.g. 15in or 38.1cm)")
         val = float(m.group(1))
-        if val <= 0:
-            raise ValueError(f"{label.capitalize()} must be greater than 0")
-        return val * 2.54 if m.group(2).startswith("in") else val
-    m = re.match(r"^(\d+)'\s*(\d+(?:\.\d+)?)\"?$", raw)
-    if m:
-        feet, inches = float(m.group(1)), float(m.group(2))
-        return (feet * 12 + inches) * 2.54
-    raw = add_decimal(raw)
-    m = re.match(r"^([\d.]+)\s*(cm|in|inch|inches)?$", raw)
+        return val * CM_PER_IN if m.group(2).startswith("in") else val
+
+    ft = re.match(r"^(\d+)'\s*(\d+(?:\.\d+)?)\"?$", s)
+    if ft:
+        return (float(ft.group(1)) * 12.0 + float(ft.group(2))) * CM_PER_IN
+
+    m = re.match(r"^([\d.]+)\s*(cm|in|inch|inches)?$", _dec(s))
     if m:
         val = float(m.group(1))
-        unit = m.group(2) or "cm"
-        return val * 2.54 if unit.startswith("in") else val
+        return val * CM_PER_IN if (m.group(2) or "").startswith("in") else val
     raise ValueError(f"Could not parse {label} -- try e.g. 178cm or 5'10\"")
 
 
-def parse_mass(raw, label):
-    """Parse a weight measurement into kilograms.
-    Accepts "72kg", "160lb", "160lbs", or a bare number (assumed lb)."""
-    raw = add_decimal(raw.strip().lower())
-    m = re.match(r"^([\d.]+)\s*(kg|lb|lbs|pounds?)?$", raw)
+def parse_mass(raw: str, label: str = "weight") -> float:
+    m = re.match(r"^([\d.]+)\s*(kg|lb|lbs|pounds?)?$", _dec(raw.strip().lower()))
     if m:
         val = float(m.group(1))
-        unit = m.group(2) or "lb"
-        return val if unit == "kg" else val / 2.20462
+        return val if (m.group(2) or "lb") == "kg" else val / LB_PER_KG
     raise ValueError(f"Could not parse {label} -- try e.g. 160lb or 72kg")
 
 
-def parse_sex(raw):
-    raw = raw.strip().lower()
-    if raw in ("m", "male"):
+def parse_sex(raw: str) -> str:
+    s = raw.strip().lower()
+    if s in ("m", "male"):
         return "m"
-    if raw in ("f", "female"):
+    if s in ("f", "female"):
         return "f"
     raise ValueError("Enter 'm' or 'f'")
 
 
-def parse_activity(raw):
-    raw = raw.strip().lower()
-    if raw not in ACTIVITY_LEVELS:
-        raise ValueError(f"Choose one of: {', '.join(ACTIVITY_LEVELS)}")
-    return raw
+def parse_activity(raw: str) -> str:
+    s = raw.strip().lower()
+    if s not in ACTIVITY:
+        raise ValueError(f"Choose one of: {', '.join(ACTIVITY)}")
+    return s
 
 
-def parse_age(raw):
+def parse_age(raw: str) -> int:
     try:
         age = int(raw.strip())
-    except ValueError:
-        raise ValueError("Age must be a whole number")
+    except ValueError as exc:
+        raise ValueError("Age must be a whole number") from exc
     if not 1 <= age <= 120:
         raise ValueError("Age must be between 1 and 120")
     return age
 
 
-def parse_kcal(raw):
+def parse_kcal(raw: str) -> float:
     try:
         val = float(raw.strip().lower().replace("kcal", "").replace(",", ""))
-    except ValueError:
-        raise ValueError("Enter calories as a number, e.g. 2000")
+    except ValueError as exc:
+        raise ValueError("Enter calories as a number, e.g. 2000") from exc
     if val < 0:
         raise ValueError("Calories can't be negative")
     return val
 
 
-def parse_percent(raw):
-    """Parse a body fat percentage like "22" or "22%"."""
+def parse_percent(raw: str) -> float:
     try:
         val = float(raw.strip().rstrip("%"))
-    except ValueError:
-        raise ValueError(f"'{raw}' isn't a number")
+    except ValueError as exc:
+        raise ValueError(f"'{raw}' isn't a number") from exc
     if not 0 < val < 100:
-        raise ValueError(f"{raw} isn't a valid body fat percentage (use 1-99)")
+        raise ValueError(f"{raw} isn't a valid percentage (use 1-99)")
     return val
 
 
-def kg_to_lb(kg):
-    return kg * 2.20462
+def kg_to_lb(kg: float) -> float:
+    return kg * LB_PER_KG
 
 
-def cm_to_ft_in(cm):
-    """Format centimeters as feet and inches, e.g. 6'5". Prefixed with ~
-    when the nearest whole inch isn't an (almost) exact match."""
-    total_in = cm / 2.54
-    feet, inches = divmod(round(total_in), 12)
-    approx = "" if abs(total_in - round(total_in)) < 0.05 else "~"
+def cm_to_ft_in(cm: float) -> str:
+    total_in = cm / CM_PER_IN
+    nearest = round(total_in)
+    feet, inches = divmod(nearest, 12)
+    approx = "" if abs(total_in - nearest) < 0.05 else "~"
     return f"{approx}{feet}'{inches}\""
 
 
-# --- CALCULATIONS -------------------------------------------------------
-
-def calc_bmr(sex, weight_kg, height_cm, age):
-    base = 10 * weight_kg + 6.25 * height_cm - 5 * age
-    return base + 5 if sex == "m" else base - 161
+def row(label: str, val: str, w: int = 18) -> str:
+    return f"{(label + ':'):<{w}} {val}"
 
 
-def calc_tdee(bmr, activity_level):
-    return bmr * ACTIVITY_LEVELS[activity_level]
+def fmt_weeks(weeks: float) -> str:
+    whole = max(1, round(weeks))
+    return f"~{whole} week{'s' if whole != 1 else ''} (~{weeks / WEEKS_PER_MONTH:.1f} months)"
 
 
-def calc_bodyfat(sex, waist_cm, neck_cm, height_cm, hip_cm=None):
-    """U.S. Navy method, metric form. Raises ValueError if the
-    measurements given don't produce a mathematically valid result
-    (e.g. waist smaller than neck)."""
+def fmt_ts(ts: str | None) -> str:
+    return ts.replace("T", " ") if ts else "unknown time"
+
+
+# --- CALCULATIONS -----------------------------------------------------
+
+def calc_tdee(sex: str, weight_kg: float, height_cm: float, age: int, activity: str) -> float:
+    bmr = 10.0 * weight_kg + 6.25 * height_cm - 5.0 * age + (5.0 if sex == "m" else -161.0)
+    return bmr * ACTIVITY[activity]
+
+
+def calc_bodyfat(sex: str, waist_cm: float, neck_cm: float, height_cm: float, hip_cm: float | None = None) -> float:
     if sex == "m":
         diff = waist_cm - neck_cm
         if diff <= 0:
             raise ValueError("waist must be greater than neck")
-        return 495 / (1.0324 - 0.19077 * math.log10(diff) + 0.15456 * math.log10(height_cm)) - 450
-    diff = waist_cm + hip_cm - neck_cm
-    if diff <= 0:
-        raise ValueError("waist + hip must be greater than neck")
-    return 495 / (1.29579 - 0.35004 * math.log10(diff) + 0.22100 * math.log10(height_cm)) - 450
+        denom = 1.0324 - 0.19077 * math.log10(diff) + 0.15456 * math.log10(height_cm)
+    else:
+        if hip_cm is None:
+            raise ValueError("hip measurement is required for female body fat estimate")
+        diff = waist_cm + hip_cm - neck_cm
+        if diff <= 0:
+            raise ValueError("waist + hip must be greater than neck")
+        denom = 1.29579 - 0.35004 * math.log10(diff) + 0.22100 * math.log10(height_cm)
+    return 495.0 / denom - 450.0
 
 
-def bodyfat_category(sex, pct):
-    # These published ranges use whole-percent boundaries (e.g. 14-17,
-    # then 18-24) with no fractional overlap -- a raw percentage like
-    # 17.4% falls in the gap between them and would hit neither range.
-    # Rounding first matches how these tables are meant to be read.
+def bf_category(sex: str, pct: float) -> str:
     rounded = round(pct)
     for name, lo, hi in BODYFAT_CATEGORIES[sex]:
         if lo <= rounded <= hi:
@@ -207,342 +187,7 @@ def bodyfat_category(sex, pct):
     return "Obese"
 
 
-# --- DATABASE -------------------------------------------------------------
-
-def get_conn():
-    os.makedirs(APP_DIR, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    cols_sql = ", ".join(
-        f"{f} TEXT" if f in ("sex", "activity_level")
-        else f"{f} INTEGER" if f == "age"
-        else f"{f} REAL"
-        for f in FIELDS
-    )
-    conn.execute(f"""
-        CREATE TABLE IF NOT EXISTS entries (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT NOT NULL,
-            {cols_sql}
-        )
-    """)
-    return conn
-
-
-def insert_entry(conn, **fields):
-    """Insert a new timestamped row. Fields not passed stay NULL -- this
-    is what makes each edit a partial snapshot rather than a full record."""
-    now = datetime.now().isoformat(timespec="seconds")
-    cols = ["timestamp"] + list(fields.keys())
-    placeholders = ",".join("?" * len(cols))
-    conn.execute(
-        f"INSERT INTO entries ({','.join(cols)}) VALUES ({placeholders})",
-        [now] + list(fields.values()),
-    )
-    conn.commit()
-
-
-def get_latest(conn, field):
-    """Most recently logged value of a single field, scanning across all
-    entries (not just the literal latest row) -- the core of the
-    partial-snapshot model. field is always one of the fixed FIELDS
-    names above, never user input, so the f-string here is safe."""
-    row = conn.execute(
-        f"SELECT {field} AS v, timestamp FROM entries "
-        f"WHERE {field} IS NOT NULL ORDER BY timestamp DESC, id DESC LIMIT 1"
-    ).fetchone()
-    return (row["v"], row["timestamp"]) if row else (None, None)
-
-
-def require_profile(conn):
-    sex, _ = get_latest(conn, "sex")
-    height, _ = get_latest(conn, "height_cm")
-    age, _ = get_latest(conn, "age")
-    activity, _ = get_latest(conn, "activity_level")
-    if not all([sex, height, age, activity]):
-        print("[-] Profile incomplete. Run: lean --profile --edit")
-        sys.exit(1)
-    return sex, height, age, activity
-
-
-def compute_tdee(sex, height_cm, age, activity, weight_kg):
-    return calc_tdee(calc_bmr(sex, weight_kg, height_cm, age), activity)
-
-
-# --- INTAKE SAFETY GUIDANCE -----------------------------------------------
-# Informational only -- never blocks an entry, just surfaces where it
-# falls relative to commonly-cited general guidelines. Rough deficit ->
-# rate-of-weightloss math (3500 kcal =~ 1 lb) is the same estimate used
-# elsewhere in this script; none of this is personalized medical advice.
-
-def rate_to_deficit(lb_per_week):
-    return lb_per_week * 3500 / 7
-
-
-def nutrition_floor(sex):
-    """Commonly-cited general-population minimum intake, below which
-    meeting basic nutritional needs gets difficult for most people
-    without medical supervision -- not an individualized figure."""
-    return 1500 if sex == "m" else 1200
-
-
-def deficit_guidance(tdee, sex):
-    mild = tdee - rate_to_deficit(0.5)
-    moderate = tdee - rate_to_deficit(1.0)
-    upper = tdee - rate_to_deficit(2.0)
-    floor = nutrition_floor(sex)
-    # Whichever is higher protects against both failure modes: a high-TDEE
-    # person's 2 lb/wk intake could sit well above the flat floor, while a
-    # lower-TDEE person's could fall below it.
-    effective_floor = max(upper, floor)
-    return {"mild": mild, "moderate": moderate, "upper_2lb": upper,
-            "nutrition_floor": floor, "effective_floor": effective_floor}
-
-
-def current_tdee(conn):
-    """(tdee, sex) from the latest profile + weight, or None if either is
-    missing."""
-    sex, _ = get_latest(conn, "sex")
-    height, _ = get_latest(conn, "height_cm")
-    age, _ = get_latest(conn, "age")
-    activity, _ = get_latest(conn, "activity_level")
-    weight, _ = get_latest(conn, "weight_kg")
-    if not all([sex, height, age, activity, weight]):
-        return None
-    return compute_tdee(sex, height, age, activity, weight), sex
-
-
-def print_intake_warning(tdee, intake, sex):
-    """Prints nothing unless intake is below the general safe minimum."""
-    g = deficit_guidance(tdee, sex)
-    if intake < g["effective_floor"]:
-        print()
-        print(f"[!] This intake is below what's generally considered a safe minimum for your numbers")
-        print(f"    (~{g['effective_floor']:.0f} kcal/day). Losing weight too fast risks losing muscle and")
-        print(f"    bone density along with fat, not just fat. Consider a higher intake.")
-
-
-# --- INPUT HELPER -------------------------------------------------------
-
-def prompt(label, default=None, cast=str, hint=None):
-    suffix = f" [{hint if hint is not None else default}]" if default is not None else ""
-    while True:
-        raw = input(f"{label}{suffix}: ").strip()
-        if not raw and default is not None:
-            return default
-        if not raw:
-            print("  A value is required.")
-            continue
-        try:
-            return cast(raw)
-        except ValueError as e:
-            print(f"  {e}")
-
-
-def prompt_log(label, current, cast, hint=None):
-    """Optional prompt for a value that's logged over time. Enter skips it
-    (nothing is recorded); the last logged value is shown for reference."""
-    shown = f" [{hint if hint is not None else current}]" if current is not None else ""
-    while True:
-        raw = input(f"{label}{shown} (Enter to skip): ").strip()
-        if not raw:
-            return None
-        try:
-            return cast(raw)
-        except ValueError as e:
-            print(f"  {e}")
-
-
-# --- EDIT HANDLERS -------------------------------------------------------
-
-def prompt_weight(conn):
-    """Prompt for weight; returns {} if skipped."""
-    cur, _ = get_latest(conn, "weight_kg")
-    val = prompt_log("Weight (e.g. 160lb or 72kg)", cur,
-                      lambda r: parse_mass(r, "weight"),
-                      hint=f"{cur:.1f}kg" if cur is not None else None)
-    return {} if val is None else {"weight_kg": val}
-
-
-def prompt_intake(conn):
-    """Prompt for calorie intake; returns {} if skipped."""
-    cur, _ = get_latest(conn, "intake_kcal")
-    val = prompt_log("Calorie intake today (kcal)", cur, parse_kcal,
-                      hint=f"{cur:.0f}" if cur is not None else None)
-    return {} if val is None else {"intake_kcal": val}
-
-
-def prompt_weight_intake(conn):
-    """Prompt for weight and intake; returns only the fields actually entered."""
-    fields = prompt_weight(conn)
-    fields.update(prompt_intake(conn))
-    return fields
-
-
-def warn_if_low_intake(conn, fields):
-    if "intake_kcal" not in fields:
-        return
-    result = current_tdee(conn)
-    if result:
-        print_intake_warning(result[0], fields["intake_kcal"], result[1])
-
-
-def edit_profile(conn):
-    cur_sex, _ = get_latest(conn, "sex")
-    cur_height, _ = get_latest(conn, "height_cm")
-    cur_age, _ = get_latest(conn, "age")
-    cur_activity, _ = get_latest(conn, "activity_level")
-
-    sex = prompt("Sex (m/f)", cur_sex, parse_sex)
-    height = prompt("Height (e.g. 5'10\" or 178cm)", cur_height,
-                     lambda r: parse_length(r, "height"),
-                     hint=f"{cur_height:.1f}cm" if cur_height else None)
-    age = prompt("Age", cur_age, parse_age)
-    print(f"Activity levels: {', '.join(ACTIVITY_LEVELS)}")
-    activity = prompt("Activity level", cur_activity, parse_activity)
-
-    fields = dict(sex=sex, height_cm=height, age=age, activity_level=activity)
-    fields.update(prompt_weight_intake(conn))
-    insert_entry(conn, **fields)
-    print("\n[+] Profile updated.")
-    warn_if_low_intake(conn, fields)
-
-
-def edit_weight(conn):
-    fields = prompt_weight(conn)
-    if not fields:
-        print("\nNothing logged.")
-        return
-    insert_entry(conn, **fields)
-    print("\n[+] Weight logged.")
-
-
-def edit_intake(conn):
-    fields = prompt_intake(conn)
-    if not fields:
-        print("\nNothing logged.")
-        return
-    insert_entry(conn, **fields)
-    print("\n[+] Intake logged.")
-    warn_if_low_intake(conn, fields)
-
-
-def edit_bodyfat(conn):
-    sex, _ = get_latest(conn, "sex")
-    if not sex:
-        print("[-] Set your profile first: lean --profile --edit")
-        sys.exit(1)
-
-    cur_neck, _ = get_latest(conn, "neck_cm")
-    cur_waist, _ = get_latest(conn, "waist_cm")
-    cur_hip, _ = get_latest(conn, "hip_cm")
-
-    # Weight first (Enter skips it), same as in the profile.
-    weight_fields = prompt_weight(conn)
-
-    neck = prompt("Neck (in or cm, e.g. 15in or 38cm)", cur_neck,
-                   lambda r: parse_length(r, "neck", require_unit=True),
-                   hint=f"{cur_neck:.1f}cm" if cur_neck else None)
-    waist = prompt("Waist (in or cm, e.g. 34in or 86cm)", cur_waist,
-                    lambda r: parse_length(r, "waist", require_unit=True),
-                    hint=f"{cur_waist:.1f}cm" if cur_waist else None)
-
-    fields = dict(waist_cm=waist, neck_cm=neck, **weight_fields)
-    if sex == "f":
-        fields["hip_cm"] = prompt("Hip (in or cm, e.g. 38in or 97cm)", cur_hip,
-                                   lambda r: parse_length(r, "hip", require_unit=True),
-                                   hint=f"{cur_hip:.1f}cm" if cur_hip else None)
-
-    insert_entry(conn, **fields)
-    print("\n[+] Measurements and weight logged." if weight_fields else "\n[+] Measurements logged.")
-
-
-# --- DISPLAY HANDLERS -----------------------------------------------------
-
-def display_profile(conn):
-    sex, _ = get_latest(conn, "sex")
-    age, _ = get_latest(conn, "age")
-    height, _ = get_latest(conn, "height_cm")
-    weight, weight_ts = get_latest(conn, "weight_kg")
-    activity, _ = get_latest(conn, "activity_level")
-    intake, intake_ts = get_latest(conn, "intake_kcal")
-
-    if not any(v is not None for v in (sex, height, age, activity, weight, intake)):
-        print("No profile set yet. Run: lean --profile --edit")
-        return
-
-    print("----- Profile -----")
-    print(f"Sex:             {sex or 'not set'}")
-    print(f"Age:             {age if age else 'not set'}")
-    print(f"Height:          {f'{height:.1f}cm ({cm_to_ft_in(height)})' if height else 'not set'}")
-    print(f"Weight:          {f'{kg_to_lb(weight):.1f} lb ({weight:.1f} kg)' if weight is not None else 'not set'}")
-    print(f"Intake:          {f'{intake:.0f} kcal' if intake is not None else 'not set'}")
-    print(f"Activity level:  {activity or 'not set'}")
-
-
-def display_weight(conn):
-    weight, _ = get_latest(conn, "weight_kg")
-    if weight is None:
-        print("No weight logged yet. Run: lean --weight --edit")
-        return
-    print("----- Weight -----")
-    print(f"Weight:          {kg_to_lb(weight):.1f} lb ({weight:.1f} kg)")
-
-
-def display_weight_change(conn, direction):
-    """Calorie targets for weight loss ("loss") or weight gain ("gain")."""
-    require_profile(conn)
-    result = current_tdee(conn)
-    if result is None:
-        print("[-] Log your weight first: lean --weight --edit")
-        sys.exit(1)
-    tdee, sex = result
-    if direction == "loss":
-        g = deficit_guidance(tdee, sex)
-        print("----- Weight Loss -----")
-        print(f"TDEE:                    {tdee:.0f} kcal/day (maintenance)")
-        print(f"Mild weight loss        (-0.5 lb/wk):  ~{g['mild']:.0f} kcal/day")
-        print(f"Weight loss             (-1.0 lb/wk):  ~{g['moderate']:.0f} kcal/day")
-        print(f"Extreme weight loss     (-2.0 lb/wk):  ~{g['upper_2lb']:.0f} kcal/day")
-        intake, _ = get_latest(conn, "intake_kcal")
-        if intake is not None:
-            print_intake_warning(tdee, intake, sex)
-    else:
-        print("----- Weight Gain -----")
-        print(f"TDEE:                    {tdee:.0f} kcal/day (maintenance)")
-        for label, rate in (("Mild weight gain       ", 0.5),
-                            ("Weight gain            ", 1.0),
-                            ("Extreme weight gain    ", 2.0)):
-            print(f"{label} (+{rate:.1f} lb/wk):  ~{tdee + rate_to_deficit(rate):.0f} kcal/day")
-
-
-def measured_bodyfat(conn):
-    """(sex, body fat %) from your latest measurements, or exit with a hint."""
-    sex, height, age, activity = require_profile(conn)
-    waist, _ = get_latest(conn, "waist_cm")
-    neck, _ = get_latest(conn, "neck_cm")
-    hip, _ = get_latest(conn, "hip_cm") if sex == "f" else (None, None)
-
-    if waist is None or neck is None or (sex == "f" and hip is None):
-        print("[-] Log your measurements first: lean --bodyfat --edit")
-        sys.exit(1)
-
-    try:
-        return sex, calc_bodyfat(sex, waist, neck, height, hip)
-    except ValueError as e:
-        print(f"[-] Measurements don't produce a valid result ({e}).")
-        sys.exit(1)
-
-
-def display_bodyfat(conn):
-    sex, pct = measured_bodyfat(conn)
-    print("----- Body Fat -----")
-    print(f"Estimate:        {pct:.1f}%")
-    print(f"Category:        {bodyfat_category(sex, pct)}")
-    print("(Navy method estimate -- accuracy varies at extremes)")
-
-
-def format_bodyfat_range(lo, hi):
+def fmt_bf_range(lo: int, hi: int) -> str:
     if lo <= 0:
         return f"{hi}% or less"
     if hi >= 100:
@@ -550,336 +195,672 @@ def format_bodyfat_range(lo, hi):
     return f"{lo}-{hi}%"
 
 
-def display_bodyfat_range(conn):
-    """lean --bodyfat --range : body fat categories for your sex (both if no sex is
-    set yet), highest to lowest, marking yours if measurements exist."""
-    sex, _ = get_latest(conn, "sex")
-    height, _ = get_latest(conn, "height_cm")
-    waist, _ = get_latest(conn, "waist_cm")
-    neck, _ = get_latest(conn, "neck_cm")
-    hip, _ = get_latest(conn, "hip_cm")
+def rate_kcal(lb_per_week: float) -> float:
+    return lb_per_week * KCAL_PER_LB / 7.0
 
-    current = None  # (category, pct), only if everything needed is on file
-    if sex and height and waist and neck and (sex == "m" or hip):
+
+def kcal_rate(daily_delta: float) -> float:
+    return abs(daily_delta) * 7.0 / KCAL_PER_LB
+
+
+def safe_floor(sex: str) -> float:
+    return 1500.0 if sex == "m" else 1200.0
+
+
+# --- DATABASE & SNAPSHOTS ---------------------------------------------
+
+def get_conn() -> sqlite3.Connection:
+    os.makedirs(APP_DIR, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cols = ", ".join(f"{f} {SQL_TYPES.get(f, 'REAL')}" for f in ALL_FIELDS)
+    conn.execute(f"CREATE TABLE IF NOT EXISTS entries (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, {cols})")
+    return conn
+
+
+def insert_entry(conn: sqlite3.Connection, **fields: Any) -> str | None:
+    if not fields:
+        return None
+    now = datetime.now().isoformat(timespec="seconds")
+    cols = ["timestamp", *fields.keys()]
+    placeholders = ",".join("?" * len(cols))
+    conn.execute(f"INSERT INTO entries ({','.join(cols)}) VALUES ({placeholders})", [now, *fields.values()])
+    conn.commit()
+    return now
+
+
+def snapshot(conn: sqlite3.Connection, fields: tuple[str, ...] | list[str] = ALL_FIELDS) -> dict[str, Any]:
+    wanted = list(dict.fromkeys(fields))
+    out: dict[str, Any] = {f: None for f in wanted}
+    missing = set(wanted)
+    if not missing:
+        return out
+    for r in conn.execute(f"SELECT {', '.join(wanted)} FROM entries ORDER BY timestamp DESC, id DESC"):
+        for col in list(missing):
+            if r[col] is not None:
+                out[col] = r[col]
+                missing.remove(col)
+        if not missing:
+            break
+    return out
+
+
+def latest_with_ts(conn: sqlite3.Connection, field: str) -> tuple[Any, str | None]:
+    r = conn.execute(
+        f"SELECT {field} AS v, timestamp FROM entries WHERE {field} IS NOT NULL ORDER BY timestamp DESC, id DESC LIMIT 1"
+    ).fetchone()
+    return (r["v"], r["timestamp"]) if r else (None, None)
+
+
+def rolling_avg(conn: sqlite3.Connection, field: str, days: int = 7) -> tuple[float | None, int]:
+    cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+    rows = conn.execute(
+        f"SELECT {field} AS v FROM entries WHERE {field} IS NOT NULL AND timestamp >= ? ORDER BY timestamp DESC, id DESC",
+        (cutoff,),
+    ).fetchall()
+    vals = [float(r["v"]) for r in rows]
+    if not vals:
+        return None, 0
+    return sum(vals) / len(vals), len(vals)
+
+
+def need(snap: dict[str, Any], fields: tuple[str, ...] | list[str], msg: str, hint: str) -> None:
+    if any(snap.get(f) is None for f in fields):
+        raise LeanError(msg, hint)
+
+
+def tdee_from_snap(snap: dict[str, Any]) -> float | None:
+    if all(snap.get(f) is not None for f in (*PROFILE_FIELDS, "weight_kg")):
+        return calc_tdee(snap["sex"], snap["weight_kg"], snap["height_cm"], snap["age"], snap["activity_level"])
+    return None
+
+
+# --- PROMPTS & EDITS --------------------------------------------------
+
+def ask(label: str, *, current: Any = None, hint: str | None = None,
+        cast: Callable[[str], Any] = str, optional: bool = False) -> Any:
+    shown = hint if hint is not None else current
+    suffix = f" [{shown}]" if shown is not None else ""
+    tail = " (Enter to skip)" if optional else ""
+    while True:
+        raw = input(f"{label}{suffix}{tail}: ").strip()
+        if not raw:
+            if optional:
+                return None
+            print("  A value is required.")
+            continue
         try:
-            pct = calc_bodyfat(sex, waist, neck, height, hip)
-            current = (bodyfat_category(sex, pct), pct)
+            return cast(raw)
+        except ValueError as exc:
+            print(f"  {exc}")
+
+
+def ask_opt_field(snap: dict[str, Any], field: str, label: str, fmt_hint: Callable[[Any], str],
+                  cast: Callable[[str], Any]) -> dict[str, float]:
+    cur = snap.get(field)
+    val = ask(label, current=cur, hint=fmt_hint(cur) if cur is not None else None, cast=cast, optional=True)
+    return {} if val is None else {field: val}
+
+
+def warn_low_intake(conn: sqlite3.Connection, fields: dict[str, Any]) -> None:
+    if "intake_kcal" not in fields:
+        return
+    snap = snapshot(conn, (*PROFILE_FIELDS, "weight_kg"))
+    tdee = tdee_from_snap(snap)
+    if tdee is not None:
+        floor = max(tdee - rate_kcal(2.0), safe_floor(snap["sex"]))
+        if fields["intake_kcal"] < floor:
+            print(f"\n[!] Below general safe minimum (~{floor:.0f} kcal/day); rapid loss risks lean mass.")
+
+
+def edit_profile(conn: sqlite3.Connection) -> None:
+    cur = snapshot(conn, (*PROFILE_FIELDS, "weight_kg", "intake_kcal"))
+    print(f"Activity levels: {', '.join(ACTIVITY)}")
+    specs = [
+        ("sex", "Sex (m/f)", None, parse_sex),
+        ("height_cm", "Height (e.g. 5'10\" or 178cm)", lambda v: f"{v:.1f}cm", lambda r: parse_length(r, "height")),
+        ("age", "Age", None, parse_age),
+        ("activity_level", "Activity level", None, parse_activity),
+    ]
+    fields: dict[str, Any] = {}
+    for k, lbl, hf, fn in specs:
+        has_existing = cur[k] is not None
+        val = ask(lbl, current=cur[k], hint=hf(cur[k]) if hf and has_existing else None, cast=fn, optional=has_existing)
+        if val is not None:
+            fields[k] = val
+    fields.update(ask_opt_field(cur, "weight_kg", "Weight (e.g. 160lb or 72kg)", lambda v: f"{v:.1f}kg", lambda r: parse_mass(r, "weight")))
+    fields.update(ask_opt_field(cur, "intake_kcal", "Calorie intake today (kcal)", lambda v: f"{v:.0f}", parse_kcal))
+    if not fields:
+        print("\nNothing changed.")
+        return
+    insert_entry(conn, **fields)
+    print("\n[+] Profile updated.")
+    warn_low_intake(conn, fields)
+
+
+def edit_bodyfat(conn: sqlite3.Connection) -> None:
+    cur = snapshot(conn, ("sex", "weight_kg", *BODYFAT_FIELDS))
+    sex = cur["sex"]
+    if not sex:
+        raise LeanError("Set your profile first", "lean --profile --edit")
+    fields: dict[str, Any] = {
+        **ask_opt_field(cur, "weight_kg", "Weight (e.g. 160lb or 72kg)", lambda v: f"{v:.1f}kg", lambda r: parse_mass(r, "weight"))
+    }
+    bf_specs = [
+        ("neck_cm", "neck", "Neck (in or cm, e.g. 15in or 38cm)", True),
+        ("waist_cm", "waist", "Waist (in or cm, e.g. 34in or 86cm)", True),
+    ]
+    if sex == "f":
+        bf_specs.append(("hip_cm", "hip", "Hip (in or cm, e.g. 38in or 97cm)", True))
+    for col, name, text, req_unit in bf_specs:
+        has_existing = cur[col] is not None
+        val = ask(
+            text,
+            current=cur[col],
+            hint=f"{cur[col]:.1f}cm" if has_existing else None,
+            cast=lambda r, n=name, u=req_unit: parse_length(r, n, require_unit=u),
+            optional=has_existing,
+        )
+        if val is not None:
+            fields[col] = val
+    if not fields:
+        print("\nNothing changed.")
+        return
+    insert_entry(conn, **fields)
+    print("\n[+] Measurements and weight logged." if "weight_kg" in fields else "\n[+] Measurements logged.")
+
+
+def log_inline_value(conn: sqlite3.Connection, kind: str, raw_val: str, *, as_json: bool = False) -> dict[str, Any]:
+    if kind == "weight":
+        val = parse_mass(raw_val, "weight")
+        ts = insert_entry(conn, weight_kg=val)
+        payload: dict[str, Any] = {
+            "type": "log_weight",
+            "timestamp": ts,
+            "weight_kg": round(val, 4),
+            "weight_lb": round(kg_to_lb(val), 2),
+        }
+        if not as_json:
+            print(f"[+] Weight logged: {kg_to_lb(val):.1f} lb ({val:.1f} kg)")
+        return payload
+
+    val = parse_kcal(raw_val)
+    ts = insert_entry(conn, intake_kcal=val)
+    if not as_json:
+        print(f"[+] Intake logged: {val:.0f} kcal")
+        warn_low_intake(conn, {"intake_kcal": val})
+    return {"type": "log_intake", "timestamp": ts, "intake_kcal": val}
+
+
+EDIT_HANDLERS: dict[str, Callable[[sqlite3.Connection], None]] = {
+    "profile": edit_profile,
+    "bodyfat": edit_bodyfat,
+}
+
+
+# --- REPORT BUILDERS (TEXT + JSON) ------------------------------------
+
+def _measured_bf(snap: dict[str, Any]) -> tuple[str, float]:
+    need(snap, PROFILE_FIELDS, "Profile incomplete", "lean --profile --edit")
+    sex = snap["sex"]
+    bf_req = ["waist_cm", "neck_cm"] + (["hip_cm"] if sex == "f" else [])
+    need(snap, bf_req, "Log your measurements first", "lean --bodyfat --edit")
+    try:
+        return sex, calc_bodyfat(sex, snap["waist_cm"], snap["neck_cm"], snap["height_cm"], snap["hip_cm"])
+    except ValueError as exc:
+        raise LeanError(f"Measurements don't produce a valid result ({exc})") from exc
+
+
+def view_profile(conn: sqlite3.Connection, *, as_json: bool = False) -> dict[str, Any]:
+    vals = snapshot(conn, (*PROFILE_FIELDS, "weight_kg", "intake_kcal"))
+    h, w, k = vals["height_cm"], vals["weight_kg"], vals["intake_kcal"]
+    data: dict[str, Any] = {
+        "type": "profile",
+        "sex": vals["sex"],
+        "age": vals["age"],
+        "height_cm": round(h, 2) if h is not None else None,
+        "height_ft_in": cm_to_ft_in(h) if h is not None else None,
+        "weight_kg": round(w, 4) if w is not None else None,
+        "weight_lb": round(kg_to_lb(w), 2) if w is not None else None,
+        "intake_kcal": k,
+        "activity_level": vals["activity_level"],
+    }
+    if not as_json:
+        if not any(v is not None for v in vals.values()):
+            print("No profile set yet. Run: lean --profile --edit")
+            return data
+        print("----- Profile -----")
+        print(row("Sex", vals["sex"] or "not set"))
+        print(row("Age", str(vals["age"]) if vals["age"] else "not set"))
+        print(row("Height", f"{h:.1f}cm ({cm_to_ft_in(h)})" if h else "not set"))
+        print(row("Weight", f"{kg_to_lb(w):.1f} lb ({w:.1f} kg)" if w is not None else "not set"))
+        print(row("Intake", f"{k:.0f} kcal" if k is not None else "not set"))
+        print(row("Activity level", vals["activity_level"] or "not set"))
+    return data
+
+
+def view_weight(conn: sqlite3.Connection, *, as_json: bool = False) -> dict[str, Any]:
+    w, ts = latest_with_ts(conn, "weight_kg")
+    avg, n = rolling_avg(conn, "weight_kg", days=7)
+    data: dict[str, Any] = {
+        "type": "weight",
+        "weight_kg": round(w, 4) if w is not None else None,
+        "weight_lb": round(kg_to_lb(w), 2) if w is not None else None,
+        "timestamp": ts,
+        "avg_7d_kg": round(avg, 4) if avg is not None else None,
+        "avg_7d_lb": round(kg_to_lb(avg), 2) if avg is not None else None,
+        "samples_7d": n,
+    }
+    if not as_json:
+        if w is None:
+            print("No weight logged yet. Run: lean --weight 165lb or lean --profile --edit")
+            return data
+        print("----- Weight -----")
+        print(row("Latest", f"{kg_to_lb(w):.1f} lb ({w:.1f} kg)"))
+        print(row("Logged at", fmt_ts(ts)))
+        if avg is not None and n > 1:
+            print(row("7-day avg", f"{kg_to_lb(avg):.1f} lb ({avg:.1f} kg, {n} logs)"))
+    return data
+
+
+def view_intake(conn: sqlite3.Connection, *, as_json: bool = False) -> dict[str, Any]:
+    k, ts = latest_with_ts(conn, "intake_kcal")
+    avg, n = rolling_avg(conn, "intake_kcal", days=7)
+    data: dict[str, Any] = {
+        "type": "intake",
+        "intake_kcal": k,
+        "timestamp": ts,
+        "avg_7d_kcal": round(avg, 1) if avg is not None else None,
+        "samples_7d": n,
+    }
+    if not as_json:
+        if k is None:
+            print("No intake logged yet. Run: lean --intake 2000 or lean --profile --edit")
+            return data
+        print("----- Intake -----")
+        print(row("Latest", f"{k:.0f} kcal"))
+        print(row("Logged at", fmt_ts(ts)))
+        if avg is not None and n > 1:
+            print(row("7-day avg", f"{avg:.0f} kcal/day ({n} logs)"))
+    return data
+
+
+def view_weight_change(conn: sqlite3.Connection, direction: str, *, as_json: bool = False) -> dict[str, Any]:
+    snap = snapshot(conn, (*PROFILE_FIELDS, "weight_kg", "intake_kcal"))
+    need(snap, PROFILE_FIELDS, "Profile incomplete", "lean --profile --edit")
+    need(snap, ("weight_kg",), "Log your weight first", "lean --weight 165lb or lean --profile --edit")
+    sex = snap["sex"]
+    tdee = calc_tdee(sex, snap["weight_kg"], snap["height_cm"], snap["age"], snap["activity_level"])
+    is_loss = direction == "loss"
+    sign = "-" if is_loss else "+"
+    rates = [0.5, 1.0, 2.0]
+    targets = [
+        {
+            "rate_lb_per_week": (tdee - rate_kcal(r)) if is_loss else (tdee + rate_kcal(r)),
+            "signed_rate_lb_per_week": -r if is_loss else r,
+            "kcal_per_day": round((tdee - rate_kcal(r)) if is_loss else (tdee + rate_kcal(r)), 1),
+        }
+        for r in rates
+    ]
+    floor = max(tdee - rate_kcal(2.0), safe_floor(sex)) if is_loss else None
+    below_floor = bool(is_loss and snap["intake_kcal"] is not None and floor is not None and snap["intake_kcal"] < floor)
+    data: dict[str, Any] = {
+        "type": direction,
+        "tdee_kcal": round(tdee, 1),
+        "targets": targets,
+        "safe_floor_kcal": round(floor, 1) if floor is not None else None,
+        "below_safe_floor": below_floor,
+    }
+    if not as_json:
+        print(f"----- {'Weight Loss' if is_loss else 'Weight Gain'} -----")
+        print(f"TDEE:                    {tdee:.0f} kcal/day (maintenance)")
+        for name, rate in (("Mild weight " + direction + "   ", 0.5),
+                           ("Weight " + direction + "        ", 1.0),
+                           ("Extreme weight " + direction + "", 2.0)):
+            target = tdee - rate_kcal(rate) if is_loss else tdee + rate_kcal(rate)
+            print(f"{name} ({sign}{rate:.1f} lb/wk):  ~{target:.0f} kcal/day")
+        if below_floor and floor is not None:
+            print(f"\n[!] Intake is below general safe minimum (~{floor:.0f} kcal/day).")
+    return data
+
+
+def view_bodyfat(conn: sqlite3.Connection, *, as_json: bool = False) -> dict[str, Any]:
+    sex, pct = _measured_bf(snapshot(conn, (*PROFILE_FIELDS, *BODYFAT_FIELDS)))
+    cat = bf_category(sex, pct)
+    data = {"type": "bodyfat", "sex": sex, "bodyfat_pct": round(pct, 2), "category": cat}
+    if not as_json:
+        print("----- Body Fat -----")
+        print(row("Estimate", f"{pct:.1f}%"))
+        print(row("Category", cat))
+        print("(Navy method estimate -- accuracy varies at extremes)")
+    return data
+
+
+def view_bodyfat_ranges(conn: sqlite3.Connection, *, as_json: bool = False) -> dict[str, Any]:
+    snap = snapshot(conn, ("sex", "height_cm", *BODYFAT_FIELDS))
+    sex = snap["sex"]
+    current = None
+    if sex and all(snap.get(f) for f in ("height_cm", "waist_cm", "neck_cm")) and (sex == "m" or snap.get("hip_cm")):
+        try:
+            pct = calc_bodyfat(sex, snap["waist_cm"], snap["neck_cm"], snap["height_cm"], snap["hip_cm"])
+            current = {"category": bf_category(sex, pct), "bodyfat_pct": round(pct, 2)}
         except ValueError:
             pass
-
     sexes = [sex] if sex else ["m", "f"]
-    for i, sx in enumerate(sexes):
-        if i:
-            print()
-        print(f"----- Body Fat Ranges ({'male' if sx == 'm' else 'female'}) -----")
-        for name, lo, hi in reversed(BODYFAT_CATEGORIES[sx]):
-            line = f"{name:<15}{format_bodyfat_range(lo, hi)}"
-            if current and current[0] == name:
-                line += f"   <- you ({current[1]:.1f}%)"
-            print(line)
-    if not sex:
-        print("\n(Set your sex with lean --profile --edit to see only your range.)")
+    ranges_by_sex = {
+        sx: [{"category": name, "min_pct": lo, "max_pct": hi, "label": fmt_bf_range(lo, hi)}
+             for name, lo, hi in reversed(BODYFAT_CATEGORIES[sx])]
+        for sx in sexes
+    }
+    data = {"type": "bodyfat-ranges", "current": current, "ranges": ranges_by_sex}
+    if not as_json:
+        for idx, sx in enumerate(sexes):
+            if idx:
+                print()
+            print(f"----- Body Fat Ranges ({'male' if sx == 'm' else 'female'}) -----")
+            for name, lo, hi in reversed(BODYFAT_CATEGORIES[sx]):
+                line = f"{name:<15}{fmt_bf_range(lo, hi)}"
+                if current and current["category"] == name:
+                    line += f"   <- you ({current['bodyfat_pct']:.1f}%)"
+                print(line)
+        if not sex:
+            print("\n(Set your sex with lean --profile --edit to see only your range.)")
+    return data
 
 
-def format_duration(weeks):
-    months = weeks / (52 / 12)
-    whole = max(1, round(weeks))
-    return f"~{whole} week{'s' if whole != 1 else ''} (~{months:.1f} months)"
-
-
-def display_bodyfat_projection(conn, values):
-    """lean --bodyfat CURRENT GOAL  (or just GOAL, starting from your
-    measured body fat). Assumes lean mass stays constant, so the whole
-    weight change is fat, at 3500 kcal per pound."""
-    weight_kg, _ = get_latest(conn, "weight_kg")
-    if weight_kg is None:
-        print("[-] Log your weight first: lean --weight --edit")
-        sys.exit(1)
+def view_goal(conn: sqlite3.Connection, values: list[float], *, as_json: bool = False) -> dict[str, Any]:
+    snap = snapshot(conn, (*PROFILE_FIELDS, "weight_kg", "intake_kcal", *BODYFAT_FIELDS))
+    need(snap, ("weight_kg",), "Log your weight first", "lean --weight 165lb or lean --profile --edit")
     if len(values) == 2:
         start, goal = values
     else:
-        _, start = measured_bodyfat(conn)
+        _, start = _measured_bf(snap)
         goal = values[0]
+
+    w_lb = kg_to_lb(snap["weight_kg"])
+    target_lb = (w_lb * (1.0 - start / 100.0)) / (1.0 - goal / 100.0)
+    delta_lb = target_lb - w_lb
+    losing = delta_lb < 0
+    chg = f"{abs(goal - start):.1f}".rstrip("0").rstrip(".")
+    tdee = tdee_from_snap(snap)
+    intake = snap["intake_kcal"]
+
+    data: dict[str, Any] = {
+        "type": "goal",
+        "start_pct": start,
+        "goal_pct": goal,
+        "current_weight_lb": round(w_lb, 2),
+        "target_weight_lb": round(target_lb, 2),
+        "delta_lb": round(delta_lb, 2),
+        "delta_kg": round(delta_lb / LB_PER_KG, 2),
+        "losing": losing,
+        "tdee_kcal": round(tdee, 1) if tdee is not None else None,
+        "intake_kcal": intake,
+    }
+    if as_json:
+        return data
 
     if abs(goal - start) < 0.05:
         print(f"Body fat is already {start:.1f}% -- nothing to change.")
-        return
+        return data
 
-    weight_lb = kg_to_lb(weight_kg)
-    lean_lb = weight_lb * (1 - start / 100)
-    target_lb = lean_lb / (1 - goal / 100)
-    delta_lb = target_lb - weight_lb
-    delta_kg = delta_lb / 2.20462
-    losing = delta_lb < 0
-
-    print("----- Body Fat Projection -----")
-    pct_change = f"{abs(goal - start):.1f}".rstrip("0").rstrip(".")
-    print(f"Body fat:        {start:.1f}% -> {goal:.1f}% "
-          f"({'Lose' if losing else 'Gain'} {pct_change}%)")
-    print(f"Weight:          {weight_lb:.1f} lb -> {target_lb:.1f} lb")
-    print(f"Weight to {'lose' if losing else 'gain'}:     {abs(delta_lb):.1f} lb ({abs(delta_kg):.1f} kg)")
-
-    result = current_tdee(conn)
-    intake, _ = get_latest(conn, "intake_kcal")
-    print()
-    print("Estimated time:")
-    if result and intake is not None:
-        tdee, sex = result
-        net = tdee - intake  # positive = deficit
+    print("----- Body Fat Goal -----")
+    print(row("Body fat", f"{start:.1f}% -> {goal:.1f}% ({'Lose' if losing else 'Gain'} {chg}%)"))
+    print(row("Weight", f"{w_lb:.1f} lb -> {target_lb:.1f} lb"))
+    print(row(f"Weight to {'lose' if losing else 'gain'}", f"{abs(delta_lb):.1f} lb ({abs(delta_lb) / LB_PER_KG:.1f} kg)"))
+    print("\nEstimated time:")
+    if tdee is not None and intake is not None:
+        net = tdee - intake
         if net == 0:
             print(f"  At your intake ({intake:.0f} kcal): maintenance, so no change")
         elif (net > 0) == losing:
-            rate = abs(net) * 7 / 3500
-            print(f"  At your intake ({intake:.0f} kcal, {rate:.2f} lb/wk): "
-                  f"{format_duration(abs(delta_lb) / rate)}")
+            rate = kcal_rate(net)
+            print(f"  At your intake ({intake:.0f} kcal, {rate:.2f} lb/wk): {fmt_weeks(abs(delta_lb) / rate)}")
         else:
-            kind = "surplus" if net < 0 else "deficit"
-            print(f"  At your intake ({intake:.0f} kcal) you're in a {kind}, which moves you the other way")
+            print(f"  At your intake ({intake:.0f} kcal) you're in a {'surplus' if net < 0 else 'deficit'}, moving the other way")
+
     for rate in (0.5, 1.0):
-        text = f"  At {rate:.1f} lb/wk"
-        if result:
-            tdee, sex = result
-            kcal = tdee - rate_to_deficit(rate) if losing else tdee + rate_to_deficit(rate)
-            text += f" (~{kcal:.0f} kcal/day)"
-            if losing and kcal < nutrition_floor(sex):
-                text += " [!] below the general safe minimum"
-        print(f"{text}: {format_duration(abs(delta_lb) / rate)}")
-    print()
-    print("(Rough estimate: assumes your lean mass stays the same and 3,500 kcal = 1 lb of fat.)")
+        line = f"  At {rate:.1f} lb/wk"
+        if tdee is not None:
+            kcal = tdee - rate_kcal(rate) if losing else tdee + rate_kcal(rate)
+            line += f" (~{kcal:.0f} kcal/day)"
+            if losing and kcal < safe_floor(snap["sex"]):
+                line += " [!] below general safe minimum"
+        print(f"{line}: {fmt_weeks(abs(delta_lb) / rate)}")
+    print("\n(Rough estimate: assumes lean mass stays constant and 3,500 kcal = 1 lb fat.)")
+    return data
 
 
-def display_intake(conn):
-    intake, _ = get_latest(conn, "intake_kcal")
-    if intake is None:
-        print("No intake logged yet. Run: lean --intake --edit")
-        return
-    print("----- Intake -----")
-    print(f"Intake:          {intake:.0f} kcal")
-
-
-def display_intake_balance(conn, want=None):
-    """Calorie deficit/surplus: TDEE minus your latest intake. want is
-    "deficit", "surplus", or None to just show whichever applies."""
-    sex, height, age, activity = require_profile(conn)
-    weight, _ = get_latest(conn, "weight_kg")
-    intake, _ = get_latest(conn, "intake_kcal")
-    if weight is None or intake is None:
-        print("[-] Log your weight and intake first: lean --weight --intake --edit")
-        sys.exit(1)
-
-    tdee = compute_tdee(sex, height, age, activity, weight)
-    net = tdee - intake  # positive = deficit, negative = surplus
-    if abs(net) < 0.5:
-        net = 0
-    weekly_lb = abs(net) * 7 / 3500
+def view_intake_balance(conn: sqlite3.Connection, want: str | None = None, *, as_json: bool = False) -> dict[str, Any]:
+    snap = snapshot(conn, (*PROFILE_FIELDS, "weight_kg", "intake_kcal"))
+    need(snap, PROFILE_FIELDS, "Profile incomplete", "lean --profile --edit")
+    if snap["weight_kg"] is None or snap["intake_kcal"] is None:
+        raise LeanError("Log your weight and intake first", "lean --weight 165lb --intake 2000 or lean --profile --edit")
+    tdee = calc_tdee(snap["sex"], snap["weight_kg"], snap["height_cm"], snap["age"], snap["activity_level"])
+    intake = snap["intake_kcal"]
+    raw_delta = tdee - intake
+    net = 0.0 if abs(raw_delta) < 0.5 else raw_delta
     state = "deficit" if net > 0 else "surplus" if net < 0 else "maintenance"
+    weekly_lb = ( -kcal_rate(net) if state == "deficit" else kcal_rate(net) ) if state != "maintenance" else 0.0
 
-    print(f"----- {'Surplus' if (want or state) == 'surplus' else 'Deficit'} -----")
-    print(f"TDEE:            {tdee:.0f} kcal/day")
-    print(f"Intake:          {intake:.0f} kcal")
-    if state == "maintenance":
-        print("Balance:         0 kcal/day (maintenance)")
-    else:
-        if want and want != state:
+    data: dict[str, Any] = {
+        "type": want or "balance",
+        "tdee_kcal": round(tdee, 1),
+        "intake_kcal": intake,
+        "daily_delta_kcal": round(raw_delta, 1),
+        "state": state,
+        "est_weekly_lb": round(weekly_lb, 3),
+    }
+    if not as_json:
+        print(f"----- {'Surplus' if (want or state) == 'surplus' else 'Deficit'} -----")
+        print(row("TDEE", f"{tdee:.0f} kcal/day"))
+        print(row("Intake", f"{intake:.0f} kcal"))
+        print(row("Daily delta", f"{'+' if raw_delta > 0 else ''}{raw_delta:.0f} kcal vs TDEE"))
+        if state == "maintenance":
+            print(row("Balance", "0 kcal/day (maintenance)"))
+        elif want and want != state:
             print(f"No {want}: you're in a {state}.")
-        label = "Deficit" if state == "deficit" else "Surplus"
-        sign = "-" if state == "deficit" else "+"
-        print(f"{label}:{' ' * (16 - len(label))}{sign}{abs(net):.0f} kcal/day")
-        print(f"Est. weekly change: {sign}{weekly_lb:.2f} lb (rough estimate)")
-
-    print_intake_warning(tdee, intake, sex)
-
-
-# --- CLEAR ---------------------------------------------------------------
-
-def confirm(question, default=False):
-    raw = input(question + (" [Y/n] " if default else " [y/N] ")).strip().lower()
-    return default if not raw else raw in ("y", "yes")
+        else:
+            sign = "-" if state == "deficit" else "+"
+            print(row("Deficit" if state == "deficit" else "Surplus", f"{sign}{abs(net):.0f} kcal/day"))
+            print(row("Est. weekly", f"{sign}{kcal_rate(net):.2f} lb/wk (rough)"))
+    return data
 
 
-def prune_empty_rows(conn):
-    conn.execute("DELETE FROM entries WHERE " + " AND ".join(f"{f} IS NULL" for f in FIELDS))
+def view_history(conn: sqlite3.Connection, limit: int = 10, *, as_json: bool = False) -> dict[str, Any]:
+    rows = conn.execute(
+        f"SELECT timestamp, {', '.join(ALL_FIELDS)} FROM entries ORDER BY timestamp DESC, id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    items = []
+    for r in rows:
+        entry: dict[str, Any] = {"timestamp": r["timestamp"]}
+        for f in ALL_FIELDS:
+            if r[f] is not None:
+                entry[f] = r[f]
+        items.append(entry)
+    data = {"type": "history", "limit": limit, "entries": items}
+    if not as_json:
+        print(f"----- Recent Entries (up to {limit}) -----")
+        if not rows:
+            print("No entries logged yet.")
+            return data
+        for r in rows:
+            parts = []
+            if r["weight_kg"] is not None:
+                parts.append(f"weight={kg_to_lb(r['weight_kg']):.1f}lb ({r['weight_kg']:.1f}kg)")
+            if r["intake_kcal"] is not None:
+                parts.append(f"intake={r['intake_kcal']:.0f}kcal")
+            bf_bits = [f"{k.replace('_cm', '')}={r[k]:.1f}cm" for k in BODYFAT_FIELDS if r[k] is not None]
+            if bf_bits:
+                parts.append("bf(" + ", ".join(bf_bits) + ")")
+            prof_bits = [f"{k}={r[k]}" for k in PROFILE_FIELDS if r[k] is not None]
+            if prof_bits:
+                parts.append("profile(" + ", ".join(prof_bits) + ")")
+            print(f"  {fmt_ts(r['timestamp'])} | {', '.join(parts) if parts else 'empty'}")
+    return data
 
 
-def clear_topic(conn, topic, assume_yes=False):
+# --- CLEAR & CLI ------------------------------------------------------
+
+def clear_topic(conn: sqlite3.Connection, topic: str, assume_yes: bool = False, *, as_json: bool = False) -> dict[str, Any]:
     if topic not in TOPIC_FIELDS:
-        print(f"[-] {topic} is calculated from the data in your profile, so it stores nothing itself.")
-        print("    To clear that data: lean --profile --edit --clear")
-        sys.exit(1)
+        raise LeanError(f"{topic} is calculated rather than stored", "lean --profile --edit --clear")
     fields = TOPIC_FIELDS[topic]
-    label = TOPIC_LABELS.get(topic, topic)
-    n = conn.execute(
-        f"SELECT COUNT(*) FROM entries WHERE {' OR '.join(f + ' IS NOT NULL' for f in fields)}"
-    ).fetchone()[0]
-    if n == 0:
-        print(f"Nothing stored for {topic}.")
-        return
-    print(f"This permanently deletes all {n} stored {label} entr{'y' if n == 1 else 'ies'}.")
-    if not assume_yes and not confirm("Continue?", default=False):
-        print("[!] Cancelled. Nothing was changed.")
-        return
+    count = conn.execute(f"SELECT COUNT(*) FROM entries WHERE {' OR '.join(f + ' IS NOT NULL' for f in fields)}").fetchone()[0]
+    if count == 0:
+        if not as_json:
+            print(f"Nothing stored for {topic}.")
+        return {"type": "clear", "topic": topic, "cleared_entries": 0, "status": "empty"}
+    label = "profile (including weight and intake)" if topic == "profile" else topic
+    if not as_json:
+        print(f"This permanently deletes all {count} stored {label} entr{'y' if count == 1 else 'ies'}.")
+        if not assume_yes and input("Continue? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("[!] Cancelled.")
+            return {"type": "clear", "topic": topic, "cleared_entries": 0, "status": "cancelled"}
     with conn:
         conn.execute(f"UPDATE entries SET {', '.join(f + ' = NULL' for f in fields)}")
-        prune_empty_rows(conn)
-    print(f"[+] Cleared {topic}.")
+        conn.execute("DELETE FROM entries WHERE " + " AND ".join(f"{f} IS NULL" for f in ALL_FIELDS))
+    if not as_json:
+        print(f"[+] Cleared {topic}.")
+    return {"type": "clear", "topic": topic, "cleared_entries": count, "status": "cleared"}
 
 
-# --- DISPATCH -------------------------------------------------------------
-
-EDIT_HANDLERS = {"profile": edit_profile, "bodyfat": edit_bodyfat,
-                  "weight": edit_weight, "intake": edit_intake}
-
-# Every report --all runs, in order. (Not the --bodyfat GOAL projection,
-# which needs percentages you give it.)
-ALL_VIEWS = ("profile", "weight", "intake", "bodyfat", "range",
-             "deficit", "surplus", "loss", "gain")
-# Which topic each report modifier belongs to.
-MODIFIER_TOPIC = {"range": "bodyfat", "deficit": "intake", "surplus": "intake",
-                  "loss": "weight", "gain": "weight"}
-
-
-class BodyfatAction(argparse.Action):
-    """Records "bodyfat" in the ordered topic list and keeps any percentages
-    that followed the flag (e.g. --bodyfat 22 17)."""
-    def __call__(self, parser, namespace, values, option_string=None):
-        topics = list(getattr(namespace, "topics", None) or [])
-        topics.append("bodyfat")
-        namespace.topics = topics
-        namespace.bodyfat_values = list(values)
-
-
-def run_topics(topics, func):
-    """Run func(topic) for each topic in order, with a blank line between.
-    A topic that bails out (e.g. missing data) doesn't stop the rest; the
-    exit status is 1 if any of them did."""
-    status = 0
-    for i, topic in enumerate(topics):
-        if i:
-            print()
-        try:
-            func(topic)
-        except SystemExit as e:
-            if e.code not in (None, 0):
-                status = 1
-    return status
-
-
-def main():
-    parser = argparse.ArgumentParser(
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
         prog="lean", description="Track calorie deficit and body fat estimates.",
         formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False,
-        epilog="""\
-Options can be combined and run in the order given.
+        epilog="Examples: lean --profile | lean --profile --edit | lean --weight 165lb --intake 2000 | "
+               "lean --deficit --json | lean --loss | lean --bodyfat-ranges | lean --goal 22 17 | lean --all",
+    )
+    view_flags = [
+        ("--profile", "profile", "profile info"),
+        ("--loss", "loss", "weight loss calorie targets"),
+        ("--gain", "gain", "weight gain calorie targets"),
+        ("--deficit", "deficit", "calorie deficit"),
+        ("--surplus", "surplus", "calorie surplus"),
+        ("--bodyfat", "bodyfat", "estimated body fat % and category"),
+        ("--bodyfat-ranges", "bodyfat-ranges", "body fat category ranges"),
+        ("--all", "all", "all reports"),
+    ]
+    for flag, view_name, help_text in view_flags:
+        p.add_argument(flag, dest="views", action="append_const", const=view_name, help=help_text)
+    p.add_argument("--body-fat-percentage", dest="views", action="append_const", const="bodyfat", help=argparse.SUPPRESS)
+    p.add_argument("--weight", nargs="?", const="", default=None, metavar="VAL", help="view weight, or log inline")
+    p.add_argument("--intake", nargs="?", const="", default=None, metavar="VAL", help="view intake, or log inline")
+    p.add_argument("--goal", nargs="+", metavar="PCT", help="body fat projection [CURRENT] GOAL")
+    p.add_argument("--history", nargs="?", const=10, type=int, metavar="N", help="show recent entries (default: 10)")
+    p.add_argument("--edit", action="store_true", help="update values")
+    p.add_argument("--clear", action="store_true", help="clear topic data (with --edit)")
+    p.add_argument("-y", dest="yes", action="store_true", help="skip --clear prompt")
+    p.add_argument("--json", action="store_true", help="output data as JSON")
+    return p
 
-examples:
-  lean --profile                   show your profile
-  lean --profile --edit            update profile, weight and intake
-  lean --weight --intake --edit    log weight, then intake
-  lean --intake --deficit          your calorie deficit
-  lean --intake --surplus          your calorie surplus
-  lean --weight --loss             calorie targets for weight loss
-  lean --weight --gain             calorie targets for weight gain
-  lean --bodyfat --range           body fat ranges for each category
-  lean --bodyfat 22 17             time to go from 22% to 17% body fat
-  lean --all                       every report
-  lean --profile --edit --clear    delete everything stored in your profile
-""")
-    parser.add_argument("--profile", dest="topics", action="append_const", const="profile",
-                        help="sex, age, height, weight, intake, activity level")
-    parser.add_argument("--weight", dest="topics", action="append_const", const="weight",
-                        help="your logged weight")
-    parser.add_argument("--loss", action="store_true",
-                        help="with --weight, calorie targets for weight loss")
-    parser.add_argument("--gain", action="store_true",
-                        help="with --weight, calorie targets for weight gain")
-    parser.add_argument("--intake", dest="topics", action="append_const", const="intake",
-                        help="your logged calorie intake")
-    parser.add_argument("--deficit", action="store_true",
-                        help="with --intake, your calorie deficit")
-    parser.add_argument("--surplus", action="store_true",
-                        help="with --intake, your calorie surplus")
-    parser.add_argument("--bodyfat", "--body-fat-percentage",
-                        dest="bodyfat_values", action=BodyfatAction, nargs="*", metavar="PCT",
-                        help="estimated body fat %% and category; with a goal "
-                             "(--bodyfat [CURRENT] GOAL), time to get there")
-    parser.add_argument("--range", action="store_true",
-                        help="with --bodyfat, show the body fat ranges for each category (by sex)")
-    parser.add_argument("--all", dest="topics", action="append_const", const="all",
-                        help="show every report (display only)")
 
-    parser.add_argument("--edit", action="store_true", help="update values")
-    parser.add_argument("--clear", action="store_true",
-                        help="delete all stored data for the topic (use with --edit)")
-    parser.add_argument("-y", dest="yes", action="store_true", help="skip the --clear confirmation")
+def run_step(fn: Callable[[], dict[str, Any]], collected: list[dict[str, Any]], *, as_json: bool) -> int:
+    try:
+        payload = fn()
+        if as_json:
+            collected.append(payload)
+        return 0
+    except LeanError as exc:
+        if as_json:
+            collected.append({"error": str(exc), "hint": exc.hint})
+        else:
+            print(f"[-] {exc}.")
+            if exc.hint:
+                print(f"    Run: {exc.hint}")
+        return 1
+    except SystemExit as exc:
+        return 1 if exc.code not in (None, 0) else 0
 
+
+def main() -> None:
+    parser = build_parser()
     args = parser.parse_args()
-    requested = args.topics or []
-    values = args.bodyfat_values or []
-    modifiers = [m for m in MODIFIER_TOPIC if getattr(args, m)]
+    as_json = bool(args.json)
+    raw_views = args.views or []
+    raw_goal = args.goal or []
+    weight_arg = args.weight
+    intake_arg = args.intake
 
-    if not requested:
-        parser.error("choose what to run, e.g. --profile, --weight, --intake, --bodyfat or --all")
-    if "all" in requested and (len(requested) > 1 or values or modifiers or args.edit or args.clear):
+    if weight_arg == "" or intake_arg == "":
+        parser.error("--weight and --intake require a value when logging inline, or omit to view")
+    if as_json and args.edit:
+        parser.error("--json cannot be combined with interactive --edit")
+
+    has_inline = weight_arg is not None or intake_arg is not None
+    if not (raw_views or raw_goal or has_inline or args.history is not None):
+        parser.error("choose what to run: --profile, --weight, --intake, --bodyfat, --goal, --history, or --all")
+    if "all" in raw_views and (len(raw_views) > 1 or raw_goal or has_inline or args.history is not None or args.edit or args.clear):
         parser.error("--all can't be combined with other options")
     if args.clear and not args.edit:
         parser.error("--clear must be combined with --edit")
-    for m in modifiers:
-        topic = MODIFIER_TOPIC[m]
-        if topic not in requested:
-            parser.error(f"--{m} goes with --{topic}, e.g. lean --{topic} --{m}")
-        if args.edit or args.clear:
-            parser.error(f"--{m} only shows a report; it can't be combined with --edit or --clear")
-    if values and (args.edit or args.clear):
-        parser.error("--bodyfat can't take percentages together with --edit or --clear")
-    if values and args.range:
-        parser.error("--range can't be combined with body fat percentages")
-    if len(values) > 2:
-        parser.error("--bodyfat takes at most two values: [CURRENT] GOAL")
+    if has_inline and (args.edit or args.clear):
+        parser.error("inline --weight/--intake cannot be combined with --edit or --clear")
+    if raw_goal and (args.edit or args.clear or len(raw_goal) > 2):
+        parser.error("--goal takes 1 or 2 percentages and cannot be used with --edit or --clear")
+    if args.history is not None and (args.edit or args.clear or args.history <= 0):
+        parser.error("--history takes a positive number and cannot be used with --edit or --clear")
+
     try:
-        values = [parse_percent(v) for v in values]
-    except ValueError as e:
-        parser.error(str(e))
+        goal_vals = [parse_percent(v) for v in raw_goal]
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    views = list(dict.fromkeys(ALL_VIEWS if "all" in raw_views else raw_views))
+    if args.edit:
+        unknown = [v for v in views if v not in EDIT_HANDLERS]
+        if unknown:
+            parser.error(f"cannot edit/clear view(s): {', '.join(unknown)}")
 
     conn = get_conn()
-    reports = {
-        "profile": lambda: display_profile(conn),
-        "weight": lambda: display_weight(conn),
-        "intake": lambda: display_intake(conn),
-        "bodyfat": lambda: display_bodyfat(conn),
-        "range": lambda: display_bodyfat_range(conn),
-        "projection": lambda: display_bodyfat_projection(conn, values),
-        "deficit": lambda: display_intake_balance(conn, "deficit"),
-        "surplus": lambda: display_intake_balance(conn, "surplus"),
-        "loss": lambda: display_weight_change(conn, "loss"),
-        "gain": lambda: display_weight_change(conn, "gain"),
+    reports: dict[str, Callable[[], dict[str, Any]]] = {
+        "profile": lambda: view_profile(conn, as_json=as_json),
+        "weight": lambda: view_weight(conn, as_json=as_json),
+        "intake": lambda: view_intake(conn, as_json=as_json),
+        "bodyfat": lambda: view_bodyfat(conn, as_json=as_json),
+        "bodyfat-ranges": lambda: view_bodyfat_ranges(conn, as_json=as_json),
+        "deficit": lambda: view_intake_balance(conn, "deficit", as_json=as_json),
+        "surplus": lambda: view_intake_balance(conn, "surplus", as_json=as_json),
+        "loss": lambda: view_weight_change(conn, "loss", as_json=as_json),
+        "gain": lambda: view_weight_change(conn, "gain", as_json=as_json),
     }
 
-    # Turn the options into an ordered list of reports to show.
-    views = []
-    for t in requested:
-        if t == "all":
-            views += ALL_VIEWS
-        elif t == "bodyfat":
-            views.append("range" if args.range else "projection" if values else "bodyfat")
-        else:
-            chosen = [m for m in modifiers if MODIFIER_TOPIC[m] == t]
-            views += chosen or [t]
-    views = list(dict.fromkeys(views))
-    topics = list(dict.fromkeys(requested))
+    steps: list[Callable[[], dict[str, Any]]] = []
+    if args.clear:
+        steps = [lambda t=t: clear_topic(conn, t, args.yes or as_json, as_json=as_json) for t in views]
+    elif args.edit:
+        steps = [lambda t=t: (EDIT_HANDLERS[t](conn) or {"type": f"edit_{t}"}) for t in views]
+    else:
+        if weight_arg is not None:
+            steps.append(lambda w=weight_arg: log_inline_value(conn, "weight", w, as_json=as_json))
+        if intake_arg is not None:
+            steps.append(lambda k=intake_arg: log_inline_value(conn, "intake", k, as_json=as_json))
+        steps.extend(reports[v] for v in views)
+        if goal_vals:
+            steps.append(lambda: view_goal(conn, goal_vals, as_json=as_json))
+        if args.history is not None:
+            steps.append(lambda: view_history(conn, args.history, as_json=as_json))
 
     status = 0
+    collected: list[dict[str, Any]] = []
     try:
-        if args.clear:
-            status = run_topics(topics, lambda t: clear_topic(conn, t, args.yes))
-        elif args.edit:
-            status = run_topics(topics, lambda t: EDIT_HANDLERS[t](conn))
-        else:
-            status = run_topics(views, lambda v: reports[v]())
+        for idx, fn in enumerate(steps):
+            if idx and not as_json:
+                print()
+            status = max(status, run_step(fn, collected, as_json=as_json))
     except (KeyboardInterrupt, EOFError):
-        print("\n[!] Cancelled.")
+        if as_json:
+            print(json.dumps({"error": "Cancelled"}, indent=2))
+        else:
+            print("\n[!] Cancelled.")
         sys.exit(1)
     finally:
         conn.close()
+
+    if as_json:
+        print(json.dumps({"results": collected}, indent=2))
     if status:
         sys.exit(status)
 

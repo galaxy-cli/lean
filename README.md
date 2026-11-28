@@ -1,242 +1,110 @@
 # lean
 
-A small command-line tool for tracking your weight and calorie intake, and for estimating your calorie deficit and body fat percentage.
+A self-contained command-line tool for tracking calorie deficit/surplus, TDEE, and U.S. Navy body-fat estimates.
 
-It's a single Python script with no dependencies. Your data is stored locally in a SQLite database, and nothing leaves your machine.
+Built strictly on the Python standard library with zero external dependencies—it creates and manages its own SQLite database automatically on first run.
+
+---
 
 ## Features
 
-- Store a profile (sex, age, height, weight, calorie intake, activity level)
-- Log weight and intake as often as you like; the latest value of each is always used
-- Calculate your daily calorie deficit or surplus and estimated weekly weight change
-- Estimate body fat percentage from neck, waist (and hip) measurements
-- Show the body fat ranges for each category, matched to your sex
-- Project how much weight and how many weeks it would take to move from one body fat percentage to another
-- See calorie targets for different rates of weight loss or weight gain, with a warning if your intake is below a general safe minimum
-- Run every report at once with `--all`
+* **Zero Dependencies:** Pure Python 3 standard library (`sqlite3`, `argparse`, `math`, `json`). No virtual environments or `pip install` required.
+* **Partial-Snapshot Data Model:** Every log inserts a new timestamped row containing only the fields you updated. Calculations resolve the latest known value for each field independently, so logging today's weight does not require re-entering your height, age, or waist measurements.
+* **Flexible Unit Parsing:** Accepts metric and imperial units seamlessly (`165lb`, `74.8kg`, `5'10"`, `178cm`, `15in`, `38.1cm`), defaulting bare weights to pounds and bare heights to centimeters.
+* **Rolling 7-Day Averages & History:** Displays 7-day rolling averages alongside your latest weight and calorie intake, plus an entry history log.
+* **Body-Fat & Goal Projections:** Calculates body-fat percentage and ACE categories via the U.S. Navy circumference method, and estimates timelines to reach a target body-fat percentage.
+* **JSON Output:** Supports `--json` across reports, goals, history, and inline logs for scripting and pipelines.
 
-## Requirements
-
-- Python 3.6 or newer (standard library only)
+---
 
 ## Installation
 
-```bash
-git clone <your-repo-url>
-cd <your-repo-name>
-chmod +x lean
-```
+1. Save the `lean` script somewhere in your `PATH` (for example, `~/.local/bin/lean`):
+   ```bash
+   chmod +x ~/.local/bin/lean
+   ```
+2. Verify it runs:
+   ```bash
+   lean --help
+   ```
 
-To run it from anywhere, put it on your `PATH`:
+Data is stored locally in `~/.local/share/lean/lean.db`.
 
-```bash
-mkdir -p ~/.local/bin
-cp lean ~/.local/bin/lean
-```
+---
 
-Or just run it in place with `./lean` or `python3 lean`.
+## Quick Start
 
-## Quick start
+1. **Set up your profile** (sex, height, age, activity level, plus optional initial weight and intake):
+   ```bash
+   lean --profile --edit
+   ```
+   *(On subsequent edits, press `Enter` on any field that already has a saved value to keep it unchanged.)*
 
-```bash
-lean --profile --edit     # set up your profile, weight and intake
-lean --intake --deficit   # see your daily calorie deficit
-lean --weight --loss      # see calorie targets for weight loss
-lean --weight --gain      # see calorie targets for weight gain
-lean --bodyfat --edit     # log weight and neck/waist measurements
-lean --bodyfat            # see your body fat estimate
-lean --bodyfat 22 17      # how long to go from 22% to 17% body fat
-lean --bodyfat --range    # body fat ranges for each category
-lean --all                # run every report
-```
+2. **Log daily weight and calorie intake inline:**
+   ```bash
+   lean --weight 165lb --intake 2000
+   ```
 
-## Commands
+3. **Check your calorie deficit and weight-loss targets:**
+   ```bash
+   lean --deficit
+   lean --loss
+   ```
 
-Options use their full names. The only short option is `-y`.
+4. **Log body-fat measurements and check your estimate:**
+   ```bash
+   lean --bodyfat --edit
+   lean --bodyfat
+   ```
 
-| Topic | Option | Shows |
-| --- | --- | --- |
-| Profile | `--profile` | Sex, age, height, weight, intake, activity level |
-| Weight | `--weight` | Your logged weight |
-| Intake | `--intake` | Your logged calorie intake |
-| Body fat | `--bodyfat` (or `--body-fat-percentage`) | Estimated body fat % and category |
-| All | `--all` | Every report below, back to back |
+---
 
-Modifiers:
+## Command Reference
 
-| Option | Goes with | Meaning |
-| --- | --- | --- |
-| `--loss` | `--weight` | Calorie targets for weight loss |
-| `--gain` | `--weight` | Calorie targets for weight gain |
-| `--deficit` | `--intake` | Your calorie deficit |
-| `--surplus` | `--intake` | Your calorie surplus |
-| `--range` | `--bodyfat` | The body fat ranges for each category |
-| `--edit` | `--profile`, `--weight`, `--intake`, `--bodyfat` | Update values instead of showing them |
-| `--clear` | `--edit` | Delete all stored data for the topic |
-| `-y` | `--clear` | Skip the confirmation prompt |
+### Viewing & Logging
 
-### Common commands
+| Command | Description |
+| :--- | :--- |
+| `lean --profile` | View your current profile, latest weight, and latest intake |
+| `lean --weight` | View your latest weight, timestamp, and 7-day average |
+| `lean --weight <VAL>` | Log a new weight inline (e.g., `165lb`, `74.8kg`, or `165`) |
+| `lean --intake` | View your latest calorie intake, timestamp, and 7-day average |
+| `lean --intake <VAL>` | Log today's calorie intake inline (e.g., `2000` or `2000kcal`) |
+| `lean --deficit` | Show your TDEE, daily calorie delta, and current deficit |
+| `lean --surplus` | Show your TDEE, daily calorie delta, and current surplus |
+| `lean --loss` | Show daily calorie targets for 0.5, 1.0, and 2.0 lb/week weight loss |
+| `lean --gain` | Show daily calorie targets for 0.5, 1.0, and 2.0 lb/week weight gain |
+| `lean --bodyfat` | Estimate body-fat percentage and ACE category (U.S. Navy method) |
+| `lean --bodyfat-ranges` | Show ACE body-fat category ranges and highlight where you fall |
+| `lean --goal [CURRENT] GOAL` | Estimate weight change and timeline to reach `GOAL`% body fat |
+| `lean --history [N]` | Show the most recent `N` logged entries (default: `10`) |
+| `lean --all` | Run all standard reports at once |
 
-| Command | What it does |
-| --- | --- |
-| `lean --profile` | Show your profile, weight and intake |
-| `lean --profile --edit` | Update your profile, weight and intake |
-| `lean --weight` | Show your logged weight |
-| `lean --weight --edit` | Log your weight |
-| `lean --weight --loss` | Show your TDEE and calorie targets for losing 0.5, 1 or 2 lb/week |
-| `lean --weight --gain` | Show your TDEE and calorie targets for gaining 0.5, 1 or 2 lb/week |
-| `lean --intake` | Show your logged calorie intake |
-| `lean --intake --edit` | Log your intake |
-| `lean --intake --deficit` | Show your calorie deficit and estimated weekly loss |
-| `lean --intake --surplus` | Show your calorie surplus and estimated weekly gain |
-| `lean --bodyfat` | Show your estimated body fat % and category |
-| `lean --bodyfat --edit` | Log your weight, then neck and waist (and hip for women) |
-| `lean --bodyfat --range` | Show the body fat ranges (obese to essential fat) for your sex |
-| `lean --bodyfat 22 17` | Project the weight change and time to go from 22% to 17% body fat |
-| `lean --bodyfat 17` | Same, starting from your measured body fat |
-| `lean --all` | Run every report |
-| `lean --profile --edit --clear` | Delete all stored profile data (including weight and intake) |
-| `lean --weight --edit --clear` | Delete all logged weights |
-| `lean --intake --edit --clear` | Delete all logged intake values |
-| `lean --bodyfat --edit --clear` | Delete all stored body fat measurements (logged weights are kept) |
+### Editing & Clearing Data
 
-If you ask for `--intake --deficit` while you're actually in a surplus (or the other way around), `lean` says so and shows the real number, so you always see where you stand.
+| Command | Description |
+| :--- | :--- |
+| `lean --profile --edit` | Interactively set or update profile fields, weight, and intake |
+| `lean --bodyfat --edit` | Interactively log neck, waist, hip (female), and optional weight |
+| `lean --<topic> --edit --clear` | Permanently delete stored data for `profile`, `weight`, `intake`, or `bodyfat` |
+| `lean --<topic> --edit --clear -y` | Clear stored topic data without a confirmation prompt |
 
-### Combining options
+### Combining Flags & JSON Output
 
-You can give more than one topic, and they run in the order you type them:
+* **Combine multiple reports or inline logs in a single command:**
+  ```bash
+  lean --weight 164.5lb --intake 1950 --deficit
+  ```
+* **Output structured JSON for scripts or `jq`:**
+  ```bash
+  lean --deficit --json
+  lean --history 5 --json
+  ```
 
-```bash
-lean --weight --intake --edit            # log your weight, then your intake
-lean --profile --bodyfat --edit          # edit your profile, then your body fat measurements
-lean --bodyfat --profile                 # show body fat, then your profile
-lean --weight --loss --gain              # show both sets of targets
-lean --profile --bodyfat --edit --clear  # clear your profile, then your body fat measurements
-```
+---
 
-If one topic can't run (for example, you haven't logged measurements yet), the rest still run and `lean` exits with status 1 at the end.
+## Calculation Notes
 
-`--loss`, `--gain`, `--deficit`, `--surplus` and `--range` only show reports calculated from your other data, so they can't be used with `--edit` or `--clear`.
-
-### `--all`
-
-`lean --all` runs every report, in this order: profile, weight, intake, body fat, body fat ranges, deficit, surplus, weight loss, weight gain. Because it shows both, one of the deficit and surplus reports will tell you it doesn't apply. The body fat projection (`--bodyfat 22 17`) isn't included, since it needs numbers from you. `--all` is display only and can't be combined with other options.
-
-### Entering values
-
-Units are flexible. Height defaults to centimeters and weight defaults to pounds if you don't give a unit. Body fat measurements are the exception: they must include `in` or `cm`.
-
-| Value | Accepted formats |
-| --- | --- |
-| Height | `178cm`, `70in`, `5'10"`, or a bare number (cm) |
-| Neck, waist, hip | `15in` or `38.1cm` (a unit is required; `15` alone is rejected) |
-| Weight | `160lb`, `72kg`, or a bare number (lb); whole numbers like `228` are treated as `228.0` |
-| Calories | `2000`, `2000kcal` |
-| Sex | `m` or `f` |
-| Activity level | `sedentary`, `light`, `moderate`, `very`, `athlete` |
-
-When you run `--profile --edit`, the current value is shown in brackets; press Enter to keep it. Weight and intake can be skipped by pressing Enter, which records nothing.
-
-## Example
-
-```
-$ lean --profile
------ Profile -----
-Sex:             m
-Age:             30
-Height:          178.0cm (~5'10")
-Weight:          160.0 lb (72.6 kg)
-Intake:          2200 kcal
-Activity level:  moderate
-
-$ lean --intake --deficit
------ Deficit -----
-TDEE:            2625 kcal/day
-Intake:          2200 kcal
-Deficit:         -425 kcal/day
-Est. weekly change: -0.85 lb (rough estimate)
-
-$ lean --weight --loss
------ Weight Loss -----
-TDEE:                    2625 kcal/day (maintenance)
-Mild weight loss        (-0.5 lb/wk):  ~2375 kcal/day
-Weight loss             (-1.0 lb/wk):  ~2125 kcal/day
-Extreme weight loss     (-2.0 lb/wk):  ~1625 kcal/day
-
-$ lean --weight --gain
------ Weight Gain -----
-TDEE:                    2625 kcal/day (maintenance)
-Mild weight gain        (+0.5 lb/wk):  ~2875 kcal/day
-Weight gain             (+1.0 lb/wk):  ~3125 kcal/day
-Extreme weight gain     (+2.0 lb/wk):  ~3625 kcal/day
-```
-
-A height shown with `~` (like `~5'10"`) means the measurement is close to, but not exactly, that many feet and inches.
-
-### Body fat ranges
-
-`lean --bodyfat --range` lists the body fat categories from highest to lowest. The ranges differ by sex, so it uses the sex in your profile; if none is set yet, it shows both. If you've logged measurements, your own category is marked.
-
-```
-$ lean --bodyfat --range
------ Body Fat Ranges (male) -----
-Obese          25% or more
-Average        18-24%
-Fitness        14-17%   <- you (17.4%)
-Athletes       6-13%
-Essential Fat  5% or less
-```
-
-The female ranges are Obese 32% or more, Average 25-31%, Fitness 21-24%, Athletes 14-20%, and Essential Fat 13% or less. `--range` only goes with `--bodyfat`, and can't be combined with `--all`, `--edit`, `--clear` or percentages.
-
-### Body fat projection
-
-`lean --bodyfat CURRENT GOAL` estimates how much fat you'd lose (or gain) and how long it would take. Give one number (`lean --bodyfat 17`) to use your measured body fat as the starting point. It needs your latest weight, and uses your TDEE and intake when they're available.
-
-```
-$ lean --bodyfat 22 17
------ Body Fat Projection -----
-Body fat:        22.0% -> 17.0%
-Weight:          160.0 lb -> 150.4 lb
-Weight to lose:     9.6 lb (4.4 kg)
-
-Estimated time:
-  At your intake (2200 kcal, 0.85 lb/wk): ~11 weeks (~2.6 months)
-  At 0.5 lb/wk (~2375 kcal/day): ~19 weeks (~4.4 months)
-  At 1.0 lb/wk (~2125 kcal/day): ~10 weeks (~2.2 months)
-
-(Rough estimate: assumes your lean mass stays the same and 3,500 kcal = 1 lb of fat.)
-```
-
-The time estimates are shown at your current intake (if it moves you toward the goal) and at 0.5 and 1.0 lb/week. For a loss, a rate that would put you below the general safe minimum intake is flagged.
-
-## How it works
-
-- **TDEE** (total daily energy expenditure) is calculated with the Mifflin-St Jeor equation for BMR, multiplied by an activity factor:
-
-  | Activity level | Multiplier |
-  | --- | --- |
-  | sedentary | 1.2 |
-  | light | 1.375 |
-  | moderate | 1.55 |
-  | very | 1.725 |
-  | athlete | 1.9 |
-
-- **Deficit** is your TDEE minus your latest logged intake. Weekly change is estimated using 3,500 kcal per pound.
-- **Body fat** uses the U.S. Navy method, then maps the result to an ACE category (Essential Fat, Athletes, Fitness, Average, Obese). It needs your profile (sex and height) plus neck and waist measurements, and hip for women.
-- **Projection:** assumes your lean mass stays the same, so the whole weight change is fat: goal weight = lean mass / (1 - goal body fat). Time is the fat change divided by the weekly rate, at 3,500 kcal per pound.
-- **Safe minimum warning:** if your logged intake is below the higher of the 2 lb/week target or a general floor (1,500 kcal for men, 1,200 kcal for women), `lean` prints a warning. This shows after logging an intake and in `--intake --deficit`, `--intake --surplus` and `--weight --loss`. It never blocks you from logging a value.
-
-## Where your data lives
-
-Everything is stored in a single SQLite file:
-
-```
-~/.local/share/lean/lean.db
-```
-
-It's created automatically on first run. Each edit adds a new timestamped row rather than overwriting old values, and `lean` always uses the most recent value of each field. The only time rows are removed is when you use `--clear`. To back up or reset everything, copy or delete that file.
-
-## Disclaimer
-
-`lean` gives rough estimates based on general formulas. It is not medical advice. Talk to a doctor or registered dietitian before making major changes to your diet.
+* **BMR & TDEE:** Uses the Mifflin-St Jeor equation multiplied by standard activity factors (`sedentary`: `1.2`, `light`: `1.375`, `moderate`: `1.55`, `very`: `1.725`, `athlete`: `1.9`).
+* **Body-Fat Percentage:** Uses the U.S. Navy circumference formula (neck and waist for males; neck, waist, and hip for females). Circumference inputs require explicit units (`in` or `cm`).
+* **Projections & Rates:** Assumes ~3,500 kcal per pound of body fat and constant lean mass during body-fat goal projections. Surfaces a general safety warning if intake falls below `1500 kcal/day` (male), `1200 kcal/day` (female), or a `2.0 lb/week` deficit rate.
