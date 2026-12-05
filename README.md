@@ -1,110 +1,81 @@
-# lean
+# `lean`
 
-A self-contained command-line tool for tracking calorie deficit/surplus, TDEE, and U.S. Navy body-fat estimates.
+A self-contained Python CLI for tracking body weight and Navy-method body fat estimates in SQLite, paired with built-in reference guides for getting lean via nutrition and bodyweight training.
 
-Built strictly on the Python standard library with zero external dependencies—it creates and manages its own SQLite database automatically on first run.
+Data is stored locally at `~/.local/share/lean/lean.db` in a single append-only `entries` table.
 
 ---
 
-## Features
+## Requirements
 
-* **Zero Dependencies:** Pure Python 3 standard library (`sqlite3`, `argparse`, `math`, `json`). No virtual environments or `pip install` required.
-* **Partial-Snapshot Data Model:** Every log inserts a new timestamped row containing only the fields you updated. Calculations resolve the latest known value for each field independently, so logging today's weight does not require re-entering your height, age, or waist measurements.
-* **Flexible Unit Parsing:** Accepts metric and imperial units seamlessly (`165lb`, `74.8kg`, `5'10"`, `178cm`, `15in`, `38.1cm`), defaulting bare weights to pounds and bare heights to centimeters.
-* **Rolling 7-Day Averages & History:** Displays 7-day rolling averages alongside your latest weight and calorie intake, plus an entry history log.
-* **Body-Fat & Goal Projections:** Calculates body-fat percentage and ACE categories via the U.S. Navy circumference method, and estimates timelines to reach a target body-fat percentage.
-* **JSON Output:** Supports `--json` across reports, goals, history, and inline logs for scripting and pipelines.
+- Python 3.10+ (uses standard library modules only)
+- `nano` (or another editor configured via `$EDITOR`) if using `lean --history --edit`
 
 ---
 
 ## Installation
 
-1. Save the `lean` script somewhere in your `PATH` (for example, `~/.local/bin/lean`):
-   ```bash
-   chmod +x ~/.local/bin/lean
-   ```
-2. Verify it runs:
-   ```bash
-   lean --help
-   ```
+Save the script as `lean` (or `lean.py`), make it executable, and place it somewhere on your `PATH`:
 
-Data is stored locally in `~/.local/share/lean/lean.db`.
+```bash
+chmod +x lean
+mkdir -p ~/.local/bin
+mv lean ~/.local/bin/lean
+```
 
 ---
 
-## Quick Start
+## Usage
 
-1. **Set up your profile** (sex, height, age, activity level, plus optional initial weight and intake):
-   ```bash
-   lean --profile --edit
-   ```
-   *(On subsequent edits, press `Enter` on any field that already has a saved value to keep it unchanged.)*
+### Viewing Reports
 
-2. **Log daily weight and calorie intake inline:**
-   ```bash
-   lean --weight 165lb --intake 2000
-   ```
+```bash
+lean --profile          # Show latest profile details and weight
+lean --weight           # Show latest weight, timestamp, and 7-day rolling average
+lean --bodyfat          # Show Navy-method body fat % estimate and category
+lean --bodyfat-ranges   # Show body fat category ranges (highlights your current estimate if available)
+lean --diet             # Show lean diet framework (Plate Method, Hara Hachi Bu, meal frequency)
+lean --exercise         # Show bodyweight training framework (high sets, low reps, 3s lowering phase)
+lean --history          # Show recent entries (default: 10; pass a count like `lean --history 20`)
+lean --all              # Show core tracked/calculated reports (`profile`, `weight`, `bodyfat`, `bodyfat-ranges`)
+```
 
-3. **Check your calorie deficit and weight-loss targets:**
-   ```bash
-   lean --deficit
-   lean --loss
-   ```
+You can combine flags in a single invocation, such as `lean --weight --bodyfat --history 5`.
 
-4. **Log body-fat measurements and check your estimate:**
-   ```bash
-   lean --bodyfat --edit
-   lean --bodyfat
-   ```
+### Logging & Editing Data
 
----
+```bash
+lean --weight 165lb     # Log a weight entry inline (supports lb, lbs, pounds, kg)
+lean --profile --edit   # Interactively set or update sex, height, age, activity level, and weight
+lean --bodyfat --edit   # Interactively log neck, waist, hip (for female), and optional weight
+lean --history --edit   # Open recent entries in `nano` for bulk editing, adding, or deleting
+```
 
-## Command Reference
+### Clearing Stored Data
 
-### Viewing & Logging
+`--clear` must be paired with `--edit` and targets stored topics (`profile`, `weight`, or `bodyfat`). It asks for confirmation before nulling those fields and pruning rows whose tracked fields are all `NULL`:
 
-| Command | Description |
-| :--- | :--- |
-| `lean --profile` | View your current profile, latest weight, and latest intake |
-| `lean --weight` | View your latest weight, timestamp, and 7-day average |
-| `lean --weight <VAL>` | Log a new weight inline (e.g., `165lb`, `74.8kg`, or `165`) |
-| `lean --intake` | View your latest calorie intake, timestamp, and 7-day average |
-| `lean --intake <VAL>` | Log today's calorie intake inline (e.g., `2000` or `2000kcal`) |
-| `lean --deficit` | Show your TDEE, daily calorie delta, and current deficit |
-| `lean --surplus` | Show your TDEE, daily calorie delta, and current surplus |
-| `lean --loss` | Show daily calorie targets for 0.5, 1.0, and 2.0 lb/week weight loss |
-| `lean --gain` | Show daily calorie targets for 0.5, 1.0, and 2.0 lb/week weight gain |
-| `lean --bodyfat` | Estimate body-fat percentage and ACE category (U.S. Navy method) |
-| `lean --bodyfat-ranges` | Show ACE body-fat category ranges and highlight where you fall |
-| `lean --goal [CURRENT] GOAL` | Estimate weight change and timeline to reach `GOAL`% body fat |
-| `lean --history [N]` | Show the most recent `N` logged entries (default: `10`) |
-| `lean --all` | Run all standard reports at once |
-
-### Editing & Clearing Data
-
-| Command | Description |
-| :--- | :--- |
-| `lean --profile --edit` | Interactively set or update profile fields, weight, and intake |
-| `lean --bodyfat --edit` | Interactively log neck, waist, hip (female), and optional weight |
-| `lean --<topic> --edit --clear` | Permanently delete stored data for `profile`, `weight`, `intake`, or `bodyfat` |
-| `lean --<topic> --edit --clear -y` | Clear stored topic data without a confirmation prompt |
-
-### Combining Flags & JSON Output
-
-* **Combine multiple reports or inline logs in a single command:**
-  ```bash
-  lean --weight 164.5lb --intake 1950 --deficit
-  ```
-* **Output structured JSON for scripts or `jq`:**
-  ```bash
-  lean --deficit --json
-  lean --history 5 --json
-  ```
+```bash
+lean --weight --edit --clear
+lean --bodyfat --edit --clear
+lean --profile --edit --clear   # Clears profile fields including weight
+```
 
 ---
 
-## Calculation Notes
+## How Data Is Stored
 
-* **BMR & TDEE:** Uses the Mifflin-St Jeor equation multiplied by standard activity factors (`sedentary`: `1.2`, `light`: `1.375`, `moderate`: `1.55`, `very`: `1.725`, `athlete`: `1.9`).
-* **Body-Fat Percentage:** Uses the U.S. Navy circumference formula (neck and waist for males; neck, waist, and hip for females). Circumference inputs require explicit units (`in` or `cm`).
-* **Projections & Rates:** Assumes ~3,500 kcal per pound of body fat and constant lean mass during body-fat goal projections. Surfaces a general safety warning if intake falls below `1500 kcal/day` (male), `1200 kcal/day` (female), or a `2.0 lb/week` deficit rate.
+`lean` writes partial snapshots to `~/.local/share/lean/lean.db` (`entries` table):
+
+- Each edit or weight log inserts a timestamped row with only the fields provided (leaving other columns `NULL`).
+- `snapshot()` resolves the latest non-null value for each requested field by scanning rows in `timestamp DESC, id DESC` order.
+- When editing history via `lean --history --edit`, existing `[entry id=...]` blocks update matching rows in place, blocks without an `id` insert new rows, and omitted blocks delete those rows. Any entry whose fields all end up `NULL` is automatically deleted.
+
+---
+
+## Built-In Frameworks
+
+- **Diet (`lean --diet`):** Combines the **Plate Method** (1/2 vegetables, 1/4 protein, 1/4 whole grains with the plate filled to 80%), **Hara Hachi Bu** (stopping around 80% fullness to leave 20% empty and account for fullness lag), and **2–3 structured meals/day**.
+- **Exercise (`lean --exercise`):** Focuses on **bodyweight compound movements** using **high sets and low reps** (for example, 5–6 sets of 3–6 clean reps), a **slow 3-second lowering (eccentric) phase**, and gradual leverage or range-of-motion progression.
+
+*(Tip: Signing in to a Google Account lets you save this conversation and come back to your `lean` script and docs later.)*
