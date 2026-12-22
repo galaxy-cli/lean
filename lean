@@ -3,13 +3,12 @@
 
 Self-contained SQLite tracker at ~/.local/share/lean/lean.db using a
 single append-only `entries` table with partial snapshots per edit.
-Latest non-null values per field are resolved by scanning backward.
-`--edit --clear` nulls or prunes stored fields for a topic.
 """
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta
+from datetime import datetime
+import json
 import math
 import os
 import re
@@ -22,9 +21,12 @@ from typing import Any, Callable
 
 APP_DIR = os.path.expanduser("~/.local/share/lean")
 DB_PATH = os.path.join(APP_DIR, "lean.db")
+FORMAT_PATH = os.path.join(APP_DIR, "format.json")
 
 CM_PER_IN = 2.54
 LB_PER_KG = 2.20462
+DEFAULT_FORMAT: dict[str, str] = {"length": "in", "mass": "lb"}
+FORMAT_CHOICES = ("in", "cm", "lb", "kg")
 
 ACTIVITY = ("sedentary", "light", "moderate", "very", "athlete")
 PROFILE_FIELDS = ("sex", "height_cm", "age", "activity_level")
@@ -36,16 +38,11 @@ BODYFAT_CATEGORIES = {
     "m": [("Essential Fat", 0, 5), ("Athletes", 6, 13), ("Fitness", 14, 17), ("Average", 18, 24), ("Obese", 25, 999)],
     "f": [("Essential Fat", 0, 13), ("Athletes", 14, 20), ("Fitness", 21, 24), ("Average", 25, 31), ("Obese", 32, 999)],
 }
-TOPIC_FIELDS = {
-    "profile": [*PROFILE_FIELDS, "weight_kg"],
-    "weight": ["weight_kg"],
-    "bodyfat": [*BODYFAT_FIELDS],
-}
-ALL_VIEWS = ("profile", "weight", "bodyfat", "bodyfat-ranges")
+ALL_VIEWS = ("method", "profile", "bodyfat", "history", "format")
 
 DIET_GUIDE = (
-    ("Plate Method", "1/2 vegetables (40% plate), 1/4 protein (20% plate), 1/4 whole grains (20% plate) at 80% fill."),
-    ("Hara Hachi Bu", "Stop at ~80% fullness (leaving 20% empty) to moderate intake and account for fullness lag."),
+    ("Plate Method", "3/10 vegetables (30%), 1/10 protein (10%), and 1/10 whole grains (10%) on the plate."),
+    ("Hara Hachi Bu", "Modified 80% fullness approach built around 3/10 veg, 1/10 protein, and 1/10 whole grains."),
     ("Meal Frequency", "2-3 structured meals/day without constant grazing to keep routine simple and steady."),
 )
 
@@ -63,7 +60,40 @@ class LeanError(LookupError):
         self.hint = hint
 
 
-# --- PARSING & FORMATTING ---------------------------------------------
+# --- FORMAT & PARSING -------------------------------------------------
+
+def load_format() -> dict[str, str]:
+    fmt = dict(DEFAULT_FORMAT)
+    if not os.path.exists(FORMAT_PATH):
+        return fmt
+    try:
+        data = json.load(open(FORMAT_PATH, encoding="utf-8"))
+        if isinstance(data, dict):
+            if data.get("length") in ("in", "cm"):
+                fmt["length"] = data["length"]
+            if data.get("mass") in ("lb", "kg"):
+                fmt["mass"] = data["mass"]
+    except (OSError, ValueError):
+        pass
+    return fmt
+
+
+def set_format_unit(unit: str) -> None:
+    fmt = load_format()
+    fmt["length" if unit in ("in", "cm") else "mass"] = unit
+    os.makedirs(APP_DIR, exist_ok=True)
+    with open(FORMAT_PATH, "w", encoding="utf-8") as fh:
+        json.dump(fmt, fh, indent=2)
+        fh.write("\n")
+    print(f"[+] Format updated: length={fmt['length']}, mass={fmt['mass']}")
+
+
+def view_format() -> None:
+    fmt = load_format()
+    print("----- Format -----")
+    print(row("Length", "inches (in)" if fmt["length"] == "in" else "centimeters (cm)"))
+    print(row("Mass", "pounds (lb)" if fmt["mass"] == "lb" else "kilograms (kg)"))
+
 
 def _dec(raw: str) -> str:
     return re.sub(r"^(\d+)(?![\d.])", r"\1.0", raw.strip())
@@ -77,32 +107,30 @@ def parse_length(raw: str, label: str, *, require_unit: bool = False) -> float:
             raise ValueError(f"Enter a positive length with unit for {label} (e.g. 15in or 38.1cm)")
         val = float(m.group(1))
         return val * CM_PER_IN if m.group(2).startswith("in") else val
-
     ft = re.match(r"^(\d+)'\s*(\d+(?:\.\d+)?)\"?$", s)
     if ft:
         return (float(ft.group(1)) * 12.0 + float(ft.group(2))) * CM_PER_IN
-
     m = re.match(r"^([\d.]+)\s*(cm|in|inch|inches)?$", _dec(s))
     if m:
         val = float(m.group(1))
-        return val * CM_PER_IN if (m.group(2) or "").startswith("in") else val
-    raise ValueError(f"Could not parse {label} -- try e.g. 178cm or 5'10\"")
+        unit = "in" if (m.group(2) or load_format()["length"]).startswith("in") else "cm"
+        return val * CM_PER_IN if unit == "in" else val
+    raise ValueError(f"Could not parse {label} -- try e.g. 5'10\" or 178cm")
 
 
 def parse_mass(raw: str, label: str = "weight") -> float:
     m = re.match(r"^([\d.]+)\s*(kg|lb|lbs|pounds?)?$", _dec(raw.strip().lower()))
     if m:
         val = float(m.group(1))
-        return val if (m.group(2) or "lb") == "kg" else val / LB_PER_KG
+        unit = m.group(2) or load_format()["mass"]
+        return val if unit == "kg" else val / LB_PER_KG
     raise ValueError(f"Could not parse {label} -- try e.g. 160lb or 72kg")
 
 
 def parse_sex(raw: str) -> str:
     s = raw.strip().lower()
-    if s in ("m", "male"):
-        return "m"
-    if s in ("f", "female"):
-        return "f"
+    if s in ("m", "male", "f", "female"):
+        return s[0]
     raise ValueError("Enter 'm' or 'f'")
 
 
@@ -123,16 +151,21 @@ def parse_age(raw: str) -> int:
     return age
 
 
-def kg_to_lb(kg: float) -> float:
-    return kg * LB_PER_KG
+def fmt_mass(kg: float, fmt: dict[str, str] | None = None) -> str:
+    return f"{kg:.1f} kg" if (fmt or load_format())["mass"] == "kg" else f"{kg * LB_PER_KG:.1f} lb"
 
 
-def cm_to_ft_in(cm: float) -> str:
+def fmt_length(cm: float, fmt: dict[str, str] | None = None) -> str:
+    return f"{cm:.1f} cm" if (fmt or load_format())["length"] == "cm" else f"{cm / CM_PER_IN:.1f} in"
+
+
+def fmt_height(cm: float, fmt: dict[str, str] | None = None) -> str:
+    if (fmt or load_format())["length"] == "cm":
+        return f"{cm:.1f} cm"
     total_in = cm / CM_PER_IN
     nearest = round(total_in)
     feet, inches = divmod(nearest, 12)
-    approx = "" if abs(total_in - nearest) < 0.05 else "~"
-    return f"{approx}{feet}'{inches}\""
+    return f"{'' if abs(total_in - nearest) < 0.05 else '~'}{feet}'{inches}\""
 
 
 def row(label: str, val: str, w: int = 18) -> str:
@@ -143,7 +176,7 @@ def fmt_ts(ts: str | None) -> str:
     return ts.replace("T", " ") if ts else "unknown time"
 
 
-# --- CALCULATIONS -----------------------------------------------------
+# --- CALCULATIONS & DB ------------------------------------------------
 
 def calc_bodyfat(sex: str, waist_cm: float, neck_cm: float, height_cm: float, hip_cm: float | None = None) -> float:
     if sex == "m":
@@ -174,10 +207,18 @@ def fmt_bf_range(lo: int, hi: int) -> str:
         return f"{hi}% or less"
     if hi >= 100:
         return f"{lo}% or more"
-    return f"{lo}-{hi}%"
+    return f"{hi}-{lo}%"
 
 
-# --- DATABASE & SNAPSHOTS ---------------------------------------------
+def bf_delta_bounds(sexes: list[str]) -> tuple[float, float]:
+    floors = [float(next(hi for name, _, hi in BODYFAT_CATEGORIES[sx] if name == "Essential Fat") + 1) for sx in sexes]
+    obese = [float(next(lo for name, lo, _ in BODYFAT_CATEGORIES[sx] if name == "Obese")) for sx in sexes]
+    return max(floors), min(obese)
+
+
+def _query(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+    return conn.execute(sql, params).fetchall()
+
 
 def get_conn() -> sqlite3.Connection:
     os.makedirs(APP_DIR, exist_ok=True)
@@ -188,13 +229,24 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
+def _values_equal(a: Any, b: Any) -> bool:
+    if a is None or b is None:
+        return a is b
+    if isinstance(a, (int, float)) and not isinstance(a, bool) and isinstance(b, (int, float)) and not isinstance(b, bool):
+        return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-9)
+    return a == b
+
+
 def insert_entry(conn: sqlite3.Connection, **fields: Any) -> str | None:
-    if not fields:
+    clean = {k: v for k, v in fields.items() if v is not None}
+    if not clean:
         return None
     now = datetime.now().isoformat(timespec="seconds")
-    cols = ["timestamp", *fields.keys()]
-    placeholders = ",".join("?" * len(cols))
-    conn.execute(f"INSERT INTO entries ({','.join(cols)}) VALUES ({placeholders})", [now, *fields.values()])
+    cols = ["timestamp", *clean.keys()]
+    conn.execute(
+        f"INSERT INTO entries ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+        [now, *clean.values()],
+    )
     conn.commit()
     return now
 
@@ -203,9 +255,7 @@ def snapshot(conn: sqlite3.Connection, fields: tuple[str, ...] | list[str] = ALL
     wanted = list(dict.fromkeys(fields))
     out: dict[str, Any] = {f: None for f in wanted}
     missing = set(wanted)
-    if not missing:
-        return out
-    for r in conn.execute(f"SELECT {', '.join(wanted)} FROM entries ORDER BY timestamp DESC, id DESC"):
+    for r in _query(conn, f"SELECT {', '.join(wanted)} FROM entries ORDER BY timestamp DESC, id DESC"):
         for col in list(missing):
             if r[col] is not None:
                 out[col] = r[col]
@@ -213,30 +263,6 @@ def snapshot(conn: sqlite3.Connection, fields: tuple[str, ...] | list[str] = ALL
         if not missing:
             break
     return out
-
-
-def latest_with_ts(conn: sqlite3.Connection, field: str) -> tuple[Any, str | None]:
-    r = conn.execute(
-        f"SELECT {field} AS v, timestamp FROM entries WHERE {field} IS NOT NULL ORDER BY timestamp DESC, id DESC LIMIT 1"
-    ).fetchone()
-    return (r["v"], r["timestamp"]) if r else (None, None)
-
-
-def rolling_avg(conn: sqlite3.Connection, field: str, days: int = 7) -> tuple[float | None, int]:
-    cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
-    rows = conn.execute(
-        f"SELECT {field} AS v FROM entries WHERE {field} IS NOT NULL AND timestamp >= ? ORDER BY timestamp DESC, id DESC",
-        (cutoff,),
-    ).fetchall()
-    vals = [float(r["v"]) for r in rows]
-    if not vals:
-        return None, 0
-    return sum(vals) / len(vals), len(vals)
-
-
-def need(snap: dict[str, Any], fields: tuple[str, ...] | list[str], msg: str, hint: str) -> None:
-    if any(snap.get(f) is None for f in fields):
-        raise LeanError(msg, hint)
 
 
 # --- PROMPTS & EDITS --------------------------------------------------
@@ -259,29 +285,33 @@ def ask(label: str, *, current: Any = None, hint: str | None = None,
             print(f"  {exc}")
 
 
-def ask_opt_field(snap: dict[str, Any], field: str, label: str, fmt_hint: Callable[[Any], str],
-                  cast: Callable[[str], Any]) -> dict[str, float]:
-    cur = snap.get(field)
-    val = ask(label, current=cur, hint=fmt_hint(cur) if cur is not None else None, cast=cast, optional=True)
-    return {} if val is None else {field: val}
+def _prompt_field(cur: dict[str, Any], field: str, label: str, fmt_hint: Callable[[Any], str] | None,
+                  cast: Callable[[str], Any]) -> dict[str, Any]:
+    has_existing = cur[field] is not None
+    val = ask(
+        label,
+        current=cur[field],
+        hint=fmt_hint(cur[field]) if fmt_hint and has_existing else None,
+        cast=cast,
+        optional=has_existing,
+    )
+    if val is not None and not _values_equal(val, cur[field]):
+        return {field: val}
+    return {}
 
 
 def edit_profile(conn: sqlite3.Connection) -> None:
-    cur = snapshot(conn, (*PROFILE_FIELDS, "weight_kg"))
+    fmt = load_format()
+    cur = snapshot(conn, PROFILE_FIELDS)
     print(f"Activity levels: {', '.join(ACTIVITY)}")
-    specs = [
+    fields: dict[str, Any] = {}
+    for k, lbl, hf, fn in (
         ("sex", "Sex (m/f)", None, parse_sex),
-        ("height_cm", "Height (e.g. 5'10\" or 178cm)", lambda v: f"{v:.1f}cm", lambda r: parse_length(r, "height")),
+        ("height_cm", "Height (e.g. 5'10\" or 178cm)", lambda v: fmt_height(v, fmt), lambda r: parse_length(r, "height")),
         ("age", "Age", None, parse_age),
         ("activity_level", "Activity level", None, parse_activity),
-    ]
-    fields: dict[str, Any] = {}
-    for k, lbl, hf, fn in specs:
-        has_existing = cur[k] is not None
-        val = ask(lbl, current=cur[k], hint=hf(cur[k]) if hf and has_existing else None, cast=fn, optional=has_existing)
-        if val is not None:
-            fields[k] = val
-    fields.update(ask_opt_field(cur, "weight_kg", "Weight (e.g. 160lb or 72kg)", lambda v: f"{v:.1f}kg", lambda r: parse_mass(r, "weight")))
+    ):
+        fields.update(_prompt_field(cur, k, lbl, hf, fn))
     if not fields:
         print("\nNothing changed.")
         return
@@ -290,30 +320,19 @@ def edit_profile(conn: sqlite3.Connection) -> None:
 
 
 def edit_bodyfat(conn: sqlite3.Connection) -> None:
+    fmt = load_format()
     cur = snapshot(conn, ("sex", "weight_kg", *BODYFAT_FIELDS))
     sex = cur["sex"]
     if not sex:
         raise LeanError("Set your profile first", "lean --profile --edit")
-    fields: dict[str, Any] = {
-        **ask_opt_field(cur, "weight_kg", "Weight (e.g. 160lb or 72kg)", lambda v: f"{v:.1f}kg", lambda r: parse_mass(r, "weight"))
-    }
+    fields: dict[str, Any] = {}
+    fields.update(_prompt_field(cur, "weight_kg", "Weight (e.g. 160lb or 72kg)", lambda v: fmt_mass(v, fmt), lambda r: parse_mass(r, "weight")))
     bf_specs = [
-        ("neck_cm", "neck", "Neck (in or cm, e.g. 15in or 38cm)", True),
-        ("waist_cm", "waist", "Waist (in or cm, e.g. 34in or 86cm)", True),
-    ]
-    if sex == "f":
-        bf_specs.append(("hip_cm", "hip", "Hip (in or cm, e.g. 38in or 97cm)", True))
-    for col, name, text, req_unit in bf_specs:
-        has_existing = cur[col] is not None
-        val = ask(
-            text,
-            current=cur[col],
-            hint=f"{cur[col]:.1f}cm" if has_existing else None,
-            cast=lambda r, n=name, u=req_unit: parse_length(r, n, require_unit=u),
-            optional=has_existing,
-        )
-        if val is not None:
-            fields[col] = val
+        ("neck_cm", "Neck (in or cm, e.g. 15in or 38cm)", "neck"),
+        ("waist_cm", "Waist (in or cm, e.g. 34in or 86cm)", "waist"),
+    ] + ([("hip_cm", "Hip (in or cm, e.g. 38in or 97cm)", "hip")] if sex == "f" else [])
+    for col, text, name in bf_specs:
+        fields.update(_prompt_field(cur, col, text, lambda v: fmt_length(v, fmt), lambda r, n=name: parse_length(r, n, require_unit=True)))
     if not fields:
         print("\nNothing changed.")
         return
@@ -328,15 +347,13 @@ def _coerce_history_field(field: str, raw: Any) -> Any:
         s = raw.strip()
         if not s or s.lower() == "none":
             return None
-        if field == "sex":
-            return parse_sex(s)
-        if field == "activity_level":
-            return parse_activity(s)
-        if field == "age":
-            return parse_age(s)
-        if field == "weight_kg":
-            return parse_mass(s, "weight")
-        return parse_length(s, field)
+        parsers: dict[str, Callable[[str], Any]] = {
+            "sex": parse_sex,
+            "activity_level": parse_activity,
+            "age": parse_age,
+            "weight_kg": lambda v: parse_mass(v, "weight"),
+        }
+        return parsers.get(field, lambda v: parse_length(v, field))(s)
     if isinstance(raw, bool):
         raise ValueError(f"{field} cannot be a boolean")
     if field == "age":
@@ -353,7 +370,7 @@ def _coerce_history_field(field: str, raw: Any) -> Any:
 
 def _render_history_editable(rows: list[sqlite3.Row], error_note: str | None = None) -> str:
     lines = [
-        "# Edit recent lean entries in nano and save to apply.",
+        "# Edit lean entries in nano and save to apply.",
         "# Each [entry ...] block has: timestamp, optional id, and field=value lines.",
         "# Clear a field by deleting its value or setting it to empty/none. Delete a block to remove it.",
     ]
@@ -379,11 +396,7 @@ def _parse_history_editable(text: str) -> list[dict[str, Any]]:
         if m_hdr:
             if cur is not None:
                 blocks.append(cur)
-            cur = {
-                "id": int(m_hdr.group(1)) if m_hdr.group(1) else None,
-                "timestamp": None,
-                "fields": {f: None for f in ALL_FIELDS},
-            }
+            cur = {"id": int(m_hdr.group(1)) if m_hdr.group(1) else None, "timestamp": None, "fields": {f: None for f in ALL_FIELDS}}
             continue
         if cur is None or "=" not in line:
             raise ValueError(f"Line {lineno}: expected [entry ...] header or key = value")
@@ -405,15 +418,11 @@ def _parse_history_editable(text: str) -> list[dict[str, Any]]:
     return blocks
 
 
-def edit_history(conn: sqlite3.Connection, limit: int = 10) -> None:
+def edit_history(conn: sqlite3.Connection) -> None:
     editor = shutil.which("nano") or os.environ.get("EDITOR")
     if not editor:
         raise LeanError("nano was not found on PATH", "Install nano or set EDITOR")
-
-    rows = conn.execute(
-        f"SELECT id, timestamp, {', '.join(ALL_FIELDS)} FROM entries ORDER BY timestamp DESC, id DESC LIMIT ?",
-        (limit,),
-    ).fetchall()
+    rows = _query(conn, f"SELECT id, timestamp, {', '.join(ALL_FIELDS)} FROM entries ORDER BY timestamp DESC, id DESC")
     if not rows:
         print("No entries to edit.")
         return
@@ -429,7 +438,7 @@ def edit_history(conn: sqlite3.Connection, limit: int = 10) -> None:
             res = subprocess.run([editor, tmp_path], check=False)
             if res.returncode != 0:
                 raise LeanError(f"Editor exited with status {res.returncode}")
-            with open(tmp_path, "r", encoding="utf-8") as fh:
+            with open(tmp_path, encoding="utf-8") as fh:
                 content = fh.read()
             try:
                 parsed = _parse_history_editable(content)
@@ -444,145 +453,141 @@ def edit_history(conn: sqlite3.Connection, limit: int = 10) -> None:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
-    original_ids = {int(r["id"]) for r in rows}
+    orig_by_id = {int(r["id"]): r for r in rows}
     kept_ids = {int(b["id"]) for b in parsed if b["id"] is not None}
-    removed_ids = sorted(original_ids - kept_ids)
+    removed_ids = sorted(set(orig_by_id) - kept_ids)
+    non_empty = [b for b in parsed if any(b["fields"][f] is not None for f in ALL_FIELDS)]
+    updated = [
+        b for b in non_empty
+        if b["id"] is not None and int(b["id"]) in orig_by_id
+        and (b["timestamp"] != orig_by_id[int(b["id"])]["timestamp"]
+             or any(not _values_equal(b["fields"][f], orig_by_id[int(b["id"])][f]) for f in ALL_FIELDS))
+    ]
+    new_blocks = [b for b in non_empty if b["id"] is None or int(b["id"]) not in orig_by_id]
+    emptied_ids = [
+        int(b["id"]) for b in parsed
+        if b["id"] is not None and int(b["id"]) in orig_by_id and all(b["fields"][f] is None for f in ALL_FIELDS)
+    ]
+
+    if not (removed_ids or updated or new_blocks or emptied_ids):
+        print("\nNothing changed.")
+        return
 
     with conn:
-        for row_id in removed_ids:
-            conn.execute("DELETE FROM entries WHERE id = ?", (row_id,))
-        for b in parsed:
-            row_id = b["id"]
+        for rid in [*removed_ids, *emptied_ids]:
+            conn.execute("DELETE FROM entries WHERE id = ?", (rid,))
+        for b in updated:
             fmap = b["fields"]
-            if row_id is not None and row_id in original_ids:
-                assignments = ", ".join(f"{f} = ?" for f in ALL_FIELDS)
-                conn.execute(
-                    f"UPDATE entries SET timestamp = ?, {assignments} WHERE id = ?",
-                    [b["timestamp"], *(fmap[f] for f in ALL_FIELDS), row_id],
-                )
-            else:
-                cols = ["timestamp", *ALL_FIELDS]
-                placeholders = ",".join("?" * len(cols))
-                conn.execute(
-                    f"INSERT INTO entries ({','.join(cols)}) VALUES ({placeholders})",
-                    [b["timestamp"], *(fmap[f] for f in ALL_FIELDS)],
-                )
+            conn.execute(
+                f"UPDATE entries SET timestamp = ?, {', '.join(f'{f} = ?' for f in ALL_FIELDS)} WHERE id = ?",
+                [b["timestamp"], *(fmap[f] for f in ALL_FIELDS), int(b["id"])],
+            )
+        cols = ["timestamp", *ALL_FIELDS]
+        for b in new_blocks:
+            fmap = b["fields"]
+            conn.execute(
+                f"INSERT INTO entries ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                [b["timestamp"], *(fmap[f] for f in ALL_FIELDS)],
+            )
         conn.execute("DELETE FROM entries WHERE " + " AND ".join(f"{f} IS NULL" for f in ALL_FIELDS))
 
-    print(f"\n[+] History updated ({len(parsed)} entry/entries kept, {len(removed_ids)} removed).")
+    print(f"\n[+] History updated ({len(non_empty)} entry/entries kept, {len(removed_ids) + len(emptied_ids)} removed).")
 
 
-def log_weight(conn: sqlite3.Connection, raw_val: str) -> None:
-    val = parse_mass(raw_val, "weight")
-    insert_entry(conn, weight_kg=val)
-    print(f"[+] Weight logged: {kg_to_lb(val):.1f} lb ({val:.1f} kg)")
+EDIT_HANDLERS: dict[str, Callable[[sqlite3.Connection], None]] = {"profile": edit_profile, "bodyfat": edit_bodyfat}
 
 
-EDIT_HANDLERS: dict[str, Callable[[sqlite3.Connection], None]] = {
-    "profile": edit_profile,
-    "bodyfat": edit_bodyfat,
-}
-
-
-# --- REPORT BUILDERS --------------------------------------------------
-
-def _measured_bf(snap: dict[str, Any]) -> tuple[str, float]:
-    need(snap, PROFILE_FIELDS, "Profile incomplete", "lean --profile --edit")
-    sex = snap["sex"]
-    bf_req = ["waist_cm", "neck_cm"] + (["hip_cm"] if sex == "f" else [])
-    need(snap, bf_req, "Log your measurements first", "lean --bodyfat --edit")
-    try:
-        return sex, calc_bodyfat(sex, snap["waist_cm"], snap["neck_cm"], snap["height_cm"], snap["hip_cm"])
-    except ValueError as exc:
-        raise LeanError(f"Measurements don't produce a valid result ({exc})") from exc
-
+# --- VIEWS ------------------------------------------------------------
 
 def view_profile(conn: sqlite3.Connection) -> None:
-    vals = snapshot(conn, (*PROFILE_FIELDS, "weight_kg"))
-    h, w = vals["height_cm"], vals["weight_kg"]
+    fmt = load_format()
+    vals = snapshot(conn, PROFILE_FIELDS)
     if not any(v is not None for v in vals.values()):
         print("No profile set yet. Run: lean --profile --edit")
         return
+    h = vals["height_cm"]
     print("----- Profile -----")
     print(row("Sex", vals["sex"] or "not set"))
     print(row("Age", str(vals["age"]) if vals["age"] else "not set"))
-    print(row("Height", f"{h:.1f}cm ({cm_to_ft_in(h)})" if h else "not set"))
-    print(row("Weight", f"{kg_to_lb(w):.1f} lb ({w:.1f} kg)" if w is not None else "not set"))
+    print(row("Height", fmt_height(h, fmt) if h else "not set"))
     print(row("Activity level", vals["activity_level"] or "not set"))
 
 
-def view_weight(conn: sqlite3.Connection) -> None:
-    w, ts = latest_with_ts(conn, "weight_kg")
-    avg, n = rolling_avg(conn, "weight_kg", days=7)
-    if w is None:
-        print("No weight logged yet. Run: lean --weight 165lb or lean --profile --edit")
-        return
-    print("----- Weight -----")
-    print(row("Latest", f"{kg_to_lb(w):.1f} lb ({w:.1f} kg)"))
-    print(row("Logged at", fmt_ts(ts)))
-    if avg is not None and n > 1:
-        print(row("7-day avg", f"{kg_to_lb(avg):.1f} lb ({avg:.1f} kg, {n} logs)"))
-
-
-def view_bodyfat(conn: sqlite3.Connection) -> None:
-    sex, pct = _measured_bf(snapshot(conn, (*PROFILE_FIELDS, *BODYFAT_FIELDS)))
-    cat = bf_category(sex, pct)
-    print("----- Body Fat -----")
-    print(row("Estimate", f"{pct:.1f}%"))
-    print(row("Category", cat))
-    print("(Navy method estimate -- accuracy varies at extremes)")
-
-
-def view_bodyfat_ranges(conn: sqlite3.Connection) -> None:
+def view_bodyfat(conn: sqlite3.Connection, pcts: list[float] | None = None) -> None:
     snap = snapshot(conn, ("sex", "height_cm", *BODYFAT_FIELDS))
     sex = snap["sex"]
-    current = None
-    if sex and all(snap.get(f) for f in ("height_cm", "waist_cm", "neck_cm")) and (sex == "m" or snap.get("hip_cm")):
-        try:
-            pct = calc_bodyfat(sex, snap["waist_cm"], snap["neck_cm"], snap["height_cm"], snap["hip_cm"])
-            current = {"category": bf_category(sex, pct), "bodyfat_pct": round(pct, 2)}
-        except ValueError:
-            pass
     sexes = [sex] if sex else ["m", "f"]
+    change_line: str | None = None
+    markers: dict[str, dict[str, list[str]]] = {sx: {} for sx in sexes}
+
+    if pcts:
+        if len(pcts) != 2:
+            raise LeanError(f"--bodyfat takes exactly 2 numbers (got {len(pcts)}), e.g. lean --bodyfat 28 22")
+        floor, obese = bf_delta_bounds(sexes)
+        start_pct, end_pct = pcts[0], pcts[1]
+        for p in (start_pct, end_pct):
+            if not math.isfinite(p) or p < floor:
+                raise LeanError(f"Body fat cannot go below essential levels ({p:g}% is below {floor:g}%)")
+        if end_pct >= obese:
+            raise LeanError(f"Target body fat ({end_pct:g}%) cannot be in or above obesity ({obese:g}%)")
+        diff = abs(start_pct - end_pct)
+        change_line = f"Lose {diff:.1f}%" if start_pct > end_pct else (f"Gain {diff:.1f}%" if end_pct > start_pct else "0.0% (no change)")
+        for sx in sexes:
+            for tag, p in (("start", start_pct), ("end", end_pct)):
+                markers[sx].setdefault(bf_category(sx, p), []).append(f"{tag}: {p:.1f}%")
+    else:
+        stored_pct: float | None = None
+        if sex and all(snap.get(f) is not None for f in ("height_cm", "waist_cm", "neck_cm")) and (sex == "m" or snap.get("hip_cm") is not None):
+            try:
+                stored_pct = calc_bodyfat(sex, snap["waist_cm"], snap["neck_cm"], snap["height_cm"], snap["hip_cm"])
+            except ValueError:
+                stored_pct = None
+        if stored_pct is not None:
+            for sx in sexes:
+                markers[sx].setdefault(bf_category(sx, stored_pct), []).append(f"you: {stored_pct:.1f}%")
+        elif not sex:
+            change_line = ""
+
     for idx, sx in enumerate(sexes):
         if idx:
             print()
         print(f"----- Body Fat Ranges ({'male' if sx == 'm' else 'female'}) -----")
         for name, lo, hi in reversed(BODYFAT_CATEGORIES[sx]):
             line = f"{name:<15}{fmt_bf_range(lo, hi)}"
-            if current and current["category"] == name:
-                line += f"   <- you ({current['bodyfat_pct']:.1f}%)"
+            if markers[sx].get(name):
+                line += f"   <- {', '.join(markers[sx][name])}"
             print(line)
-    if not sex:
-        print("\n(Set your sex with lean --profile --edit to see only your range.)")
+        if change_line:
+            print(row("Change", change_line))
+
+    if not pcts and change_line == "":
+        print("\n(Set your sex with lean --profile --edit or pass two percentages like: lean --bodyfat 28 22)")
 
 
-def view_diet() -> None:
+def view_method() -> None:
     print("----- Diet Framework -----")
     for name, summary in DIET_GUIDE:
         print(row(name, summary, w=16))
-
-
-def view_exercise() -> None:
+    print()
     print("----- Exercise Framework -----")
     for name, summary in EXERCISE_GUIDE:
         print(row(name, summary, w=16))
 
 
-def view_history(conn: sqlite3.Connection, limit: int = 10) -> None:
-    rows = conn.execute(
-        f"SELECT timestamp, {', '.join(ALL_FIELDS)} FROM entries ORDER BY timestamp DESC, id DESC LIMIT ?",
-        (limit,),
-    ).fetchall()
-    print(f"----- Recent Entries (up to {limit}) -----")
+def view_history(conn: sqlite3.Connection, limit: int | None = None) -> None:
+    fmt = load_format()
+    rows = _query(conn, f"SELECT timestamp, {', '.join(ALL_FIELDS)} FROM entries ORDER BY timestamp ASC, id ASC")
+    if limit is not None and limit >= 0:
+        rows = rows[-limit:] if limit else []
+    print("----- History -----")
     if not rows:
         print("No entries logged yet.")
         return
     for r in rows:
-        parts = []
+        parts: list[str] = []
         if r["weight_kg"] is not None:
-            parts.append(f"weight={kg_to_lb(r['weight_kg']):.1f}lb ({r['weight_kg']:.1f}kg)")
-        bf_bits = [f"{k.replace('_cm', '')}={r[k]:.1f}cm" for k in BODYFAT_FIELDS if r[k] is not None]
+            parts.append(f"weight={fmt_mass(r['weight_kg'], fmt)}")
+        bf_bits = [f"{k.replace('_cm', '')}={fmt_length(r[k], fmt)}" for k in BODYFAT_FIELDS if r[k] is not None]
         if bf_bits:
             parts.append("bf(" + ", ".join(bf_bits) + ")")
         prof_bits = [f"{k}={r[k]}" for k in PROFILE_FIELDS if r[k] is not None]
@@ -591,50 +596,28 @@ def view_history(conn: sqlite3.Connection, limit: int = 10) -> None:
         print(f"  {fmt_ts(r['timestamp'])} | {', '.join(parts) if parts else 'empty'}")
 
 
-# --- CLEAR & CLI ------------------------------------------------------
-
-def clear_topic(conn: sqlite3.Connection, topic: str) -> None:
-    if topic not in TOPIC_FIELDS:
-        raise LeanError(f"{topic} is calculated rather than stored", "lean --profile --edit --clear")
-    fields = TOPIC_FIELDS[topic]
-    count = conn.execute(f"SELECT COUNT(*) FROM entries WHERE {' OR '.join(f + ' IS NOT NULL' for f in fields)}").fetchone()[0]
-    if count == 0:
-        print(f"Nothing stored for {topic}.")
-        return
-    label = "profile (including weight)" if topic == "profile" else topic
-    print(f"This permanently deletes all {count} stored {label} entr{'y' if count == 1 else 'ies'}.")
-    if input("Continue? [y/N] ").strip().lower() not in ("y", "yes"):
-        print("[!] Cancelled.")
-        return
-    with conn:
-        conn.execute(f"UPDATE entries SET {', '.join(f + ' = NULL' for f in fields)}")
-        conn.execute("DELETE FROM entries WHERE " + " AND ".join(f"{f} IS NULL" for f in ALL_FIELDS))
-    print(f"[+] Cleared {topic}.")
-
+# --- CLI --------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="lean", description="Track weight and body fat estimates.",
-        formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False,
-        epilog="Examples: lean --profile | lean --profile --edit | lean --weight 165lb | "
-               "lean --bodyfat | lean --bodyfat-ranges | lean --diet | lean --exercise | "
-               "lean --history --edit | lean --all",
+        prog="lean",
+        usage="lean [--help] [--all] [--method] [--profile] [--bodyfat [NUM NUM]] [--history] [--format [UNIT]] [--edit]",
+        description="Track weight and body fat estimates.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+        add_help=False,
+        epilog="Examples: lean --all | lean --method | lean --profile | lean --profile --edit | "
+               "lean --bodyfat | lean --bodyfat 28 22 | lean --history | lean --format cm",
     )
-    view_flags = [
-        ("--profile", "profile", "profile info"),
-        ("--bodyfat", "bodyfat", "estimated body fat % and category"),
-        ("--bodyfat-ranges", "bodyfat-ranges", "body fat category ranges"),
-        ("--diet", "diet", "dietary habits for getting lean"),
-        ("--exercise", "exercise", "exercise habits for getting lean"),
-        ("--all", "all", "all reports"),
-    ]
-    for flag, view_name, help_text in view_flags:
-        p.add_argument(flag, dest="views", action="append_const", const=view_name, help=help_text)
-    p.add_argument("--body-fat-percentage", dest="views", action="append_const", const="bodyfat", help=argparse.SUPPRESS)
-    p.add_argument("--weight", nargs="?", const="", default=None, metavar="VAL", help="view weight, or log inline")
-    p.add_argument("--history", nargs="?", const=10, type=int, metavar="N", help="show recent entries (default: 10)")
+    p.add_argument("--help", action="help", help="show this help message and exit")
+    p.add_argument("--all", dest="views", action="append_const", const="all", help="all reports")
+    p.add_argument("--method", dest="views", action="append_const", const="method", help="diet and exercise habits for getting lean")
+    p.add_argument("--profile", dest="views", action="append_const", const="profile", help="profile info")
+    p.add_argument("--bodyfat", nargs="*", type=float, metavar="NUM", help="show body fat ranges or two-value delta")
+    p.add_argument("--body-fat-percentage", dest="legacy_bf", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--history", action="store_true", help="show entry history")
+    p.add_argument("--format", nargs="?", const="", default=None, choices=["", *FORMAT_CHOICES], metavar="UNIT", help="show or set format: in, cm, lb, kg")
     p.add_argument("--edit", action="store_true", help="update values")
-    p.add_argument("--clear", action="store_true", help="clear topic data (with --edit)")
     return p
 
 
@@ -655,55 +638,47 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     raw_views = args.views or []
-    weight_arg = args.weight
+    is_all = "all" in raw_views
+    bf_pcts: list[float] | None = [] if args.legacy_bf and args.bodyfat is None else args.bodyfat
+    has_bf = bf_pcts is not None
+    format_arg = args.format
+    has_history = args.history
+    has_format = format_arg is not None
 
-    if weight_arg == "":
-        parser.error("--weight requires a value when logging inline, or omit to view")
-
-    has_inline = weight_arg is not None
-    if not (raw_views or has_inline or args.history is not None):
-        parser.error("choose what to run: --profile, --weight, --bodyfat, --diet, --exercise, --history, or --all")
-    if "all" in raw_views and (len(raw_views) > 1 or has_inline or args.history is not None or args.edit or args.clear):
+    if not (raw_views or has_bf or has_history or has_format):
+        parser.error("choose what to run: --all, --method, --profile, --bodyfat, --history, or --format")
+    if is_all and (len(raw_views) > 1 or has_bf or has_history or has_format or args.edit):
         parser.error("--all can't be combined with other options")
-    if args.clear and not args.edit:
-        parser.error("--clear must be combined with --edit")
-    if has_inline and (args.edit or args.clear):
-        parser.error("inline --weight cannot be combined with --edit or --clear")
-    if args.history is not None and args.history <= 0:
-        parser.error("--history takes a positive number")
-    if args.history is not None and args.clear:
-        parser.error("--history cannot be combined with --clear")
 
-    views = list(dict.fromkeys(ALL_VIEWS if "all" in raw_views else raw_views))
+    views = list(dict.fromkeys(ALL_VIEWS if is_all else raw_views))
+    targets = [v for v in views if v in EDIT_HANDLERS] + (["bodyfat"] if has_bf else [])
+
     if args.edit:
-        unknown = [v for v in views if v not in EDIT_HANDLERS]
+        unknown = [v for v in targets if v not in EDIT_HANDLERS]
         if unknown:
-            parser.error(f"cannot edit/clear view(s): {', '.join(unknown)}")
+            parser.error(f"cannot edit view(s): {', '.join(unknown)}")
 
     conn = get_conn()
     reports: dict[str, Callable[[], None]] = {
+        "method": view_method,
         "profile": lambda: view_profile(conn),
-        "weight": lambda: view_weight(conn),
-        "bodyfat": lambda: view_bodyfat(conn),
-        "bodyfat-ranges": lambda: view_bodyfat_ranges(conn),
-        "diet": view_diet,
-        "exercise": view_exercise,
+        "bodyfat": lambda p=bf_pcts: view_bodyfat(conn, p),
+        "history": lambda lim=(5 if is_all else None): view_history(conn, limit=lim),
+        "format": view_format,
     }
 
     steps: list[Callable[[], None]] = []
-    if args.clear:
-        steps = [lambda t=t: clear_topic(conn, t) for t in views]
-    elif args.edit:
-        if args.history is not None:
-            hist_limit = args.history
-            steps.append(lambda n=hist_limit: edit_history(conn, n))
-        steps.extend(lambda t=t: EDIT_HANDLERS[t](conn) for t in views)
+    if has_format and not is_all:
+        steps.append(view_format if format_arg == "" else lambda u=format_arg: set_format_unit(u))
+    if args.edit:
+        if has_history:
+            steps.append(lambda: edit_history(conn))
+        steps.extend(lambda t=t: EDIT_HANDLERS[t](conn) for t in targets)
     else:
-        if weight_arg is not None:
-            steps.append(lambda w=weight_arg: log_weight(conn, w))
-        steps.extend(reports[v] for v in views)
-        if args.history is not None:
-            steps.append(lambda: view_history(conn, args.history))
+        run_views = list(views) + (["bodyfat"] if has_bf and "bodyfat" not in views else [])
+        steps.extend(reports[v] for v in run_views)
+        if has_history and "history" not in run_views:
+            steps.append(lambda: view_history(conn))
 
     status = 0
     try:
